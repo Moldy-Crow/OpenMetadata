@@ -41,6 +41,7 @@ import org.openmetadata.schema.entity.events.FilteringRules;
 import org.openmetadata.schema.entity.events.PrefixCondition;
 import org.openmetadata.schema.entity.feed.Conversation;
 import org.openmetadata.schema.entity.feed.Thread;
+import org.openmetadata.schema.settings.SettingsType;
 import org.openmetadata.schema.type.ChangeEvent;
 import org.openmetadata.schema.type.FieldChange;
 import org.openmetadata.schema.type.Status;
@@ -155,6 +156,9 @@ public final class AlertMatching {
   }
 
   public static boolean shouldTriggerAlert(ChangeEvent event, FilteringRules config) {
+    if (event != null && SettingsType.MCP_CONFIGURATION.value().equals(event.getEntityType())) {
+      return false;
+    }
     if (config == null) {
       return true;
     }

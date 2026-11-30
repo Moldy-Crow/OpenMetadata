@@ -11,6 +11,7 @@ import static org.openmetadata.schema.settings.SettingsType.MCP_CONFIGURATION;
 import static org.openmetadata.schema.settings.SettingsType.SEARCH_SETTINGS;
 import static org.openmetadata.schema.settings.SettingsType.SPARQL_QUERY_SETTINGS;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import io.swagger.v3.oas.annotations.ExternalDocumentation;
 import io.swagger.v3.oas.annotations.Hidden;
 import io.swagger.v3.oas.annotations.Operation;
@@ -25,6 +26,7 @@ import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.json.Json;
 import jakarta.json.JsonPatch;
 import jakarta.json.JsonValue;
+import jakarta.validation.ConstraintViolation;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
@@ -70,6 +72,8 @@ import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.openmetadata.common.utils.CommonUtil;
 import org.openmetadata.schema.EntityInterface;
 import org.openmetadata.schema.api.configuration.MCPConfiguration;
+import org.openmetadata.schema.api.mcp.MCPToolPolicy;
+import org.openmetadata.schema.api.mcp.MCPToolStatus;
 import org.openmetadata.schema.api.rdf.SavedSparqlQuery;
 import org.openmetadata.schema.api.search.SearchSettings;
 import org.openmetadata.schema.api.security.AuthenticationConfiguration;
@@ -123,6 +127,7 @@ import org.openmetadata.service.jdbi3.ListFilter;
 import org.openmetadata.service.jdbi3.RelationshipTypeRepository;
 import org.openmetadata.service.jdbi3.StoredSecurityConfiguration;
 import org.openmetadata.service.jdbi3.SystemRepository;
+import org.openmetadata.service.mcp.McpConfigurationStore;
 import org.openmetadata.service.monitoring.LatencyPhase;
 import org.openmetadata.service.ontology.LegacyRelationshipTypeMapper;
 import org.openmetadata.service.ontology.LegacyRelationshipTypeSynchronizer;
@@ -143,6 +148,8 @@ import org.openmetadata.service.security.policyevaluator.OperationContext;
 import org.openmetadata.service.security.policyevaluator.ResourceContext;
 import org.openmetadata.service.util.EntityUtil;
 import org.openmetadata.service.util.GlossaryTermRelationSettingsUtil;
+import org.openmetadata.service.util.RestUtil;
+import org.openmetadata.service.util.ValidatorUtil;
 import org.openmetadata.service.util.email.EmailUtil;
 
 @Path("/v1/system")
@@ -784,7 +791,10 @@ public class SystemResource {
     authorizer.authorizeAdmin(securityContext);
     SettingsType settingsType = SettingsType.fromValue(configType);
     SettingsSourceService service = settingsSourceService();
-    service.adopt(settingsType, request == null ? null : request.getPaths());
+    service.adopt(
+        settingsType,
+        request == null ? null : request.getPaths(),
+        SecurityUtil.getUserName(securityContext));
     return service
         .status(settingsType)
         .orElseThrow(() -> new NotFoundException(configType + " has no deployment configuration"));
@@ -792,7 +802,10 @@ public class SystemResource {
 
   private SettingsSourceService settingsSourceService() {
     return new SettingsSourceService(
-        Entity.getCollectionDAO().systemDAO(), systemRepository, new LocalSettingsRefresher());
+        Entity.getCollectionDAO().systemDAO(),
+        systemRepository,
+        new LocalSettingsRefresher(),
+        McpConfigurationStore.create());
   }
 
   @PUT
@@ -818,10 +831,28 @@ public class SystemResource {
     if (settingName.getConfigType() == AUTHENTICATION_CONFIGURATION
         || settingName.getConfigType() == AUTHORIZER_CONFIGURATION) {
       throw new SystemSettingsException(
-          "Access to authentication and authorizer configurations is not allowed through this endpoint");
+          "Access to authentication and authorizer configurations is not allowed through"
+              + " this endpoint");
     }
 
     authorizer.authorizeAdmin(securityContext);
+    if (settingName.getConfigType() == MCP_CONFIGURATION) {
+      JsonNode configNode = JsonUtils.valueToTree(settingName.getConfigValue());
+      if (configNode == null || !configNode.isObject()) {
+        throw new BadRequestException("MCP configuration payload must be a JSON object");
+      }
+      MCPConfiguration incoming = JsonUtils.convertValue(configNode, MCPConfiguration.class);
+      validateMcpConfigurationBeanAndUris(incoming);
+      MCPConfiguration saved =
+          McpConfigurationStore.create()
+              .replaceViaSettingsApi(incoming, SecurityUtil.getUserName(securityContext));
+      return forResponse(
+          (new RestUtil.PutResponse<>(
+                  Response.Status.OK,
+                  new Settings().withConfigType(MCP_CONFIGURATION).withConfigValue(saved),
+                  org.openmetadata.schema.type.EventType.ENTITY_UPDATED))
+              .toResponse());
+    }
     if (SettingsType.SEARCH_SETTINGS
         .value()
         .equalsIgnoreCase(settingName.getConfigType().toString())) {
@@ -933,7 +964,8 @@ public class SystemResource {
     if (name.equalsIgnoreCase(AUTHENTICATION_CONFIGURATION.value())
         || name.equalsIgnoreCase(AUTHORIZER_CONFIGURATION.value())) {
       throw new SystemSettingsException(
-          "Access to authentication and authorizer configurations is not allowed through this endpoint");
+          "Access to authentication and authorizer configurations is not allowed through"
+              + " this endpoint");
     }
 
     authorizer.authorizeAdmin(securityContext);
@@ -1011,10 +1043,22 @@ public class SystemResource {
     if (settingName.equalsIgnoreCase(AUTHENTICATION_CONFIGURATION.value())
         || settingName.equalsIgnoreCase(AUTHORIZER_CONFIGURATION.value())) {
       throw new SystemSettingsException(
-          "Access to authentication and authorizer configurations is not allowed through this endpoint");
+          "Access to authentication and authorizer configurations is not allowed through"
+              + " this endpoint");
     }
 
     authorizer.authorizeAdmin(securityContext);
+    if (MCP_CONFIGURATION.value().equalsIgnoreCase(canonicalSettingName(settingName))) {
+      MCPConfiguration saved =
+          McpConfigurationStore.create()
+              .patchViaSettingsApi(patch, SecurityUtil.getUserName(securityContext));
+      return forResponse(
+          (new RestUtil.PutResponse<>(
+                  Response.Status.OK,
+                  new Settings().withConfigType(MCP_CONFIGURATION).withConfigValue(saved),
+                  org.openmetadata.schema.type.EventType.ENTITY_UPDATED))
+              .toResponse());
+    }
     GlossaryTermRelationSettings previous =
         isRelationshipTypeSetting(settingName) ? previousRelationshipTypeSettings() : null;
     Response response = patchSetting(settingName, patch);
@@ -1679,6 +1723,71 @@ public class SystemResource {
     return McpToolRegistry.getToolNames();
   }
 
+  @GET
+  @Path("/mcp/tools/status")
+  @Operation(
+      operationId = "listMCPToolStatuses",
+      summary = "List MCP tools and their effective availability",
+      description =
+          "Metadata, annotations, and effective availability of every registered MCP tool "
+              + "evaluated against the latest persisted MCP configuration.",
+      responses = {
+        @ApiResponse(
+            responseCode = "200",
+            description = "MCP tool statuses",
+            content =
+                @Content(
+                    mediaType = "application/json",
+                    array = @ArraySchema(schema = @Schema(implementation = MCPToolStatus.class)))),
+        @ApiResponse(responseCode = "403", description = "Forbidden")
+      })
+  public List<MCPToolStatus> listMCPToolStatuses(@Context SecurityContext securityContext) {
+    authorizer.authorizeAdmin(securityContext);
+    MCPConfiguration effective = McpConfigurationStore.create().readEffective();
+    return McpToolRegistry.getToolStatuses(effective);
+  }
+
+  @PUT
+  @Path("/mcp/tools/policy")
+  @Operation(
+      operationId = "updateMCPToolPolicy",
+      summary = "Update MCP tool availability controls",
+      description =
+          "Atomically updates MCP read-only mode and disabled tool names while preserving "
+              + "concurrent general MCP configuration edits.",
+      responses = {
+        @ApiResponse(
+            responseCode = "200",
+            description = "Updated MCP tool policy",
+            content =
+                @Content(
+                    mediaType = "application/json",
+                    schema = @Schema(implementation = MCPToolPolicy.class))),
+        @ApiResponse(responseCode = "400", description = "Missing or invalid tool policy"),
+        @ApiResponse(responseCode = "403", description = "Forbidden"),
+        @ApiResponse(responseCode = "409", description = "Setting managed by deployment"),
+        @ApiResponse(responseCode = "412", description = "MCP configuration changed concurrently")
+      })
+  public MCPToolPolicy updateMCPToolPolicy(
+      @Context SecurityContext securityContext, @Valid MCPToolPolicy toolPolicy) {
+    authorizer.authorizeAdmin(securityContext);
+    if (toolPolicy == null) {
+      throw new BadRequestException("MCP tool policy must not be null.");
+    }
+    MCPToolPolicy saved =
+        McpConfigurationStore.create()
+            .updateToolPolicy(toolPolicy, SecurityUtil.getUserName(securityContext));
+    SettingsCache.invalidateSettings(MCP_CONFIGURATION.toString());
+    SecurityConfigurationManager.getInstance().reloadSecuritySystem();
+    return saved;
+  }
+
+  public Response updateMCPConfiguration(
+      SecurityContext securityContext, MCPConfiguration mcpConfig) {
+    return updateMCPConfigurationPayload(
+        securityContext, mcpConfig == null ? null : JsonUtils.valueToTree(mcpConfig));
+  }
+
   @PUT
   @Path("/mcp/config")
   @Operation(
@@ -1696,69 +1805,97 @@ public class SystemResource {
                     mediaType = "application/json",
                     schema = @Schema(implementation = MCPConfiguration.class))),
         @ApiResponse(responseCode = "400", description = "Invalid configuration"),
-        @ApiResponse(responseCode = "403", description = "Forbidden")
+        @ApiResponse(responseCode = "403", description = "Forbidden"),
+        @ApiResponse(responseCode = "409", description = "Setting managed by deployment"),
+        @ApiResponse(responseCode = "412", description = "MCP configuration changed concurrently")
       })
-  public Response updateMCPConfiguration(
-      @Context SecurityContext securityContext, @Valid MCPConfiguration mcpConfig) {
+  public Response updateMCPConfigurationPayload(
+      @Context SecurityContext securityContext,
+      @RequestBody(
+              description = "MCP server configuration",
+              required = true,
+              content =
+                  @Content(
+                      mediaType = "application/json",
+                      schema = @Schema(implementation = MCPConfiguration.class)))
+          JsonNode requestBody) {
     authorizer.authorizeAdmin(securityContext);
+    if (requestBody == null || !requestBody.isObject()) {
+      return Response.status(Response.Status.BAD_REQUEST)
+          .entity("MCP configuration payload must be a JSON object")
+          .build();
+    }
 
     try {
-      // Validate baseUrl
-      if (mcpConfig.getBaseUrl() != null && !mcpConfig.getBaseUrl().isEmpty()) {
-        try {
-          java.net.URI uri = new java.net.URI(mcpConfig.getBaseUrl());
-          if (!uri.getScheme().matches("https?")) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                .entity("baseUrl must use HTTP or HTTPS scheme")
-                .build();
-          }
-        } catch (java.net.URISyntaxException e) {
-          return Response.status(Response.Status.BAD_REQUEST)
-              .entity("Invalid baseUrl: " + e.getMessage())
-              .build();
-        }
-      }
+      MCPConfiguration mcpConfig = JsonUtils.convertValue(requestBody, MCPConfiguration.class);
+      validateMcpConfigurationBeanAndUris(mcpConfig);
 
-      // Validate allowedOrigins
-      if (mcpConfig.getAllowedOrigins() != null) {
-        for (String origin : mcpConfig.getAllowedOrigins()) {
-          if (origin.contains("*") && !origin.equals("*")) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                .entity(
-                    "Wildcard origins must be exactly '*', not partial wildcards like '"
-                        + origin
-                        + "'")
-                .build();
-          }
-          if (!origin.equals("*")) {
-            try {
-              new java.net.URI(origin);
-            } catch (java.net.URISyntaxException e) {
-              return Response.status(Response.Status.BAD_REQUEST)
-                  .entity("Invalid origin URL '" + origin + "': " + e.getMessage())
-                  .build();
-            }
-          }
-        }
-      }
-
-      Settings mcpSettings =
-          new Settings().withConfigType(MCP_CONFIGURATION).withConfigValue(mcpConfig);
-
-      systemRepository.createOrUpdate(mcpSettings);
+      MCPConfiguration savedConfig =
+          McpConfigurationStore.create()
+              .updateConfiguration(
+                  requestBody, mcpConfig, SecurityUtil.getUserName(securityContext));
 
       SettingsCache.invalidateSettings(MCP_CONFIGURATION.toString());
 
       SecurityConfigurationManager.getInstance().reloadSecuritySystem();
 
-      return Response.ok(mcpConfig).build();
-    } catch (SettingsManagedByEnvironmentException e) {
+      return Response.ok(savedConfig).build();
+    } catch (BadRequestException
+        | SettingsManagedByEnvironmentException
+        | PreconditionFailedException e) {
       throw e;
+    } catch (IllegalArgumentException e) {
+      return Response.status(Response.Status.BAD_REQUEST)
+          .entity("Invalid MCP configuration: " + e.getMessage())
+          .build();
     } catch (Exception e) {
       LOG.error("Failed to update MCP configuration", e);
       return Response.status(Response.Status.INTERNAL_SERVER_ERROR)
           .entity("Failed to update MCP configuration. Please check server logs for details.")
           .build();
+    }
+  }
+
+  private static void validateMcpConfigurationBeanAndUris(MCPConfiguration mcpConfig) {
+    Set<ConstraintViolation<MCPConfiguration>> violations =
+        ValidatorUtil.VALIDATOR.validate(mcpConfig);
+    if (!violations.isEmpty()) {
+      String details =
+          violations.stream()
+              .map(violation -> violation.getPropertyPath() + " " + violation.getMessage())
+              .sorted()
+              .reduce((left, right) -> left + ", " + right)
+              .orElse("constraint violation");
+      throw new BadRequestException("Invalid MCP configuration: " + details);
+    }
+    if (mcpConfig.getBaseUrl() != null && !mcpConfig.getBaseUrl().isEmpty()) {
+      try {
+        java.net.URI uri = new java.net.URI(mcpConfig.getBaseUrl());
+        if (uri.getScheme() == null || !uri.getScheme().matches("https?")) {
+          throw new BadRequestException("baseUrl must use HTTP or HTTPS scheme");
+        }
+      } catch (java.net.URISyntaxException e) {
+        throw new BadRequestException("Invalid baseUrl: " + e.getMessage(), e);
+      }
+    }
+    if (mcpConfig.getAllowedOrigins() != null) {
+      for (String origin : mcpConfig.getAllowedOrigins()) {
+        if (origin == null || origin.isBlank()) {
+          throw new BadRequestException("allowedOrigins entries must not be blank");
+        }
+        if (origin.contains("*") && !origin.equals("*")) {
+          throw new BadRequestException(
+              "Wildcard origins must be exactly '*', not partial wildcards like '" + origin + "'");
+        }
+        if (!origin.equals("*")) {
+          try {
+            new java.net.URI(origin);
+          } catch (java.net.URISyntaxException e) {
+            throw new BadRequestException(
+                "Invalid origin URL '" + origin + "': " + e.getMessage(), e);
+          }
+        }
+      }
     }
   }
 

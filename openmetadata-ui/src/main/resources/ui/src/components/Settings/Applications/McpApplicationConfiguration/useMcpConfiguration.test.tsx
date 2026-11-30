@@ -14,6 +14,7 @@ import { RJSFSchema } from '@rjsf/utils';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { AxiosError } from 'axios';
+import { omit } from 'lodash';
 import { ReactNode } from 'react';
 import {
   ConfigSourceMode,
@@ -60,6 +61,7 @@ const storedConfig = {
   allowedOrigins: ['http://localhost:3000'],
   maxResponseChars: 100000,
   readOnly: true,
+  disabledTools: ['sparql_query'],
   connectionTimeoutSecs: 30,
   extensions: { distribution: { enabled: true } },
 };
@@ -90,10 +92,13 @@ describe('useMcpConfiguration', () => {
     mockGetMcpConfig.mockResolvedValue(storedConfig);
     mockGetMcpTools.mockResolvedValue(['search_metadata', 'nlq_search']);
     mockGetSettingsSource.mockResolvedValue({ settings: [] });
-    mockUpdateMcpConfig.mockImplementation(async (payload) => payload);
+    mockUpdateMcpConfig.mockImplementation(async (payload) => ({
+      ...storedConfig,
+      ...payload,
+    }));
   });
 
-  it('loads the setting and exposes only the fields the form edits', async () => {
+  it('loads the setting, exposes general form fields, and separates tool controls', async () => {
     const { result } = renderUseMcpConfiguration();
 
     expect(result.current.isFetching).toBe(true);
@@ -104,9 +109,15 @@ describe('useMcpConfiguration', () => {
       baseUrl: 'https://om.example.com',
       allowedOrigins: ['http://localhost:3000'],
       maxResponseChars: 100000,
-      readOnly: true,
     });
+    expect(result.current.savedDisabledTools).toEqual(['sparql_query']);
+    expect(result.current.formSchema.properties).not.toHaveProperty('readOnly');
+    expect(result.current.formSchema.properties).not.toHaveProperty(
+      'disabledTools'
+    );
+    expect(result.current.formSchema.properties).toHaveProperty('offeredTools');
     expect(result.current.isEveryFieldManaged).toBe(false);
+    expect(result.current.isToolPolicyManaged).toBe(false);
   });
 
   it('starts from an empty form when the setting was never written', async () => {
@@ -133,7 +144,7 @@ describe('useMcpConfiguration', () => {
     expect(showErrorToast).toHaveBeenCalledWith(error);
   });
 
-  it('saves the edited fields on top of the stored ones the form does not show', async () => {
+  it('omits readOnly and disabledTools when saving general fields so server policy and extensions stay intact', async () => {
     const { result } = renderUseMcpConfiguration();
     await waitFor(() => expect(result.current.isFetching).toBe(false));
 
@@ -145,7 +156,7 @@ describe('useMcpConfiguration', () => {
     });
 
     expect(mockUpdateMcpConfig).toHaveBeenCalledWith({
-      ...storedConfig,
+      ...omit(storedConfig, ['readOnly', 'disabledTools']),
       allowedOrigins: ['https://app.example.com'],
     });
     expect(result.current.formConfig.allowedOrigins).toEqual([
@@ -155,6 +166,22 @@ describe('useMcpConfiguration', () => {
     expect(showSuccessToast).toHaveBeenCalledWith(
       'message.entity-saved-successfully'
     );
+  });
+
+  it('syncs saved tool policy in memory without triggering a refetch state', async () => {
+    const { result } = renderUseMcpConfiguration();
+    await waitFor(() => expect(result.current.isFetching).toBe(false));
+
+    act(() => {
+      result.current.syncToolPolicy({
+        readOnly: false,
+        disabledTools: ['patch_entity'],
+      });
+    });
+
+    expect(result.current.isFetching).toBe(false);
+    expect(result.current.savedDisabledTools).toEqual(['patch_entity']);
+    expect(mockGetMcpConfig).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the form values and reports the error when a save fails', async () => {
@@ -174,25 +201,6 @@ describe('useMcpConfiguration', () => {
     expect(result.current.isSaving).toBe(false);
   });
 
-  it('saves the server switch and registration policy while preserving hidden settings', async () => {
-    const { result } = renderUseMcpConfiguration();
-    await waitFor(() => expect(result.current.isFetching).toBe(false));
-    const policy = {
-      enabled: false,
-      dynamicClientRegistrationEnabled: false,
-      allowedRedirectHosts: ['trusted.example'],
-      allowLoopbackRedirects: false,
-      allowNativeRedirects: false,
-    };
-    await act(async () => result.current.saveMcpConfig(policy));
-
-    expect(mockUpdateMcpConfig).toHaveBeenCalledWith({
-      ...storedConfig,
-      ...policy,
-    });
-    expect(result.current.formConfig).toMatchObject(policy);
-  });
-
   it('blocks saves after a failed read so hidden settings cannot be lost', async () => {
     mockGetMcpConfig.mockRejectedValue({ response: { status: 500 } });
     const { result } = renderUseMcpConfiguration();
@@ -203,9 +211,9 @@ describe('useMcpConfiguration', () => {
     expect(result.current.fetchFailed).toBe(true);
   });
 
-  it('disables fields the deployment manages', async () => {
+  it('disables fields and tool controls when the deployment manages them', async () => {
     mockGetSettingsSource.mockResolvedValue({
-      settings: [mcpSource(['/allowedOrigins', '/offeredTools'])],
+      settings: [mcpSource(['/allowedOrigins', '/offeredTools', '/readOnly'])],
     });
 
     const { result } = renderUseMcpConfiguration();
@@ -221,9 +229,10 @@ describe('useMcpConfiguration', () => {
       true
     );
     expect(result.current.isEveryFieldManaged).toBe(false);
+    expect(result.current.isToolPolicyManaged).toBe(true);
   });
 
-  it('marks the whole form managed when the deployment owns every field', async () => {
+  it('marks the whole form managed when the deployment owns every general field', async () => {
     mockGetSettingsSource.mockResolvedValue({
       settings: [
         mcpSource([
@@ -235,8 +244,6 @@ describe('useMcpConfiguration', () => {
           '/baseUrl',
           '/allowedOrigins',
           '/maxResponseChars',
-          '/readOnly',
-          '/disabledTools',
           '/offeredTools',
         ]),
       ],
@@ -247,28 +254,27 @@ describe('useMcpConfiguration', () => {
     await waitFor(() => expect(result.current.isEveryFieldManaged).toBe(true));
   });
 
-  it.each(['disabledTools', 'offeredTools'])(
-    'includes registered and saved names as options for %s',
-    async (field) => {
-      mockGetMcpConfig.mockResolvedValue({
-        ...storedConfig,
-        [field]: ['sparql_query'],
-      });
+  it('includes registered and saved names as options for offeredTools', async () => {
+    mockGetMcpConfig.mockResolvedValue({
+      ...storedConfig,
+      offeredTools: ['sparql_query'],
+    });
 
-      const { result } = renderUseMcpConfiguration();
+    const { result } = renderUseMcpConfiguration();
 
-      await waitFor(() =>
-        expect(
-          (result.current.formSchema.properties?.[field] as RJSFSchema).items
-        ).toEqual({
-          type: 'string',
-          enum: ['search_metadata', 'nlq_search', 'sparql_query'],
-        })
-      );
+    await waitFor(() =>
+      expect(
+        (result.current.formSchema.properties?.offeredTools as RJSFSchema).items
+      ).toEqual({
+        type: 'string',
+        enum: ['search_metadata', 'nlq_search', 'sparql_query'],
+      })
+    );
 
-      expect(result.current.formConfig).toHaveProperty(field, ['sparql_query']);
-    }
-  );
+    expect(result.current.formConfig).toHaveProperty('offeredTools', [
+      'sparql_query',
+    ]);
+  });
 
   it('falls back to typing tool names when the tool list fails to load', async () => {
     const error = { response: { status: 500 } } as AxiosError;
@@ -278,9 +284,6 @@ describe('useMcpConfiguration', () => {
 
     await waitFor(() => expect(showErrorToast).toHaveBeenCalledWith(error));
 
-    expect(
-      result.current.formSchema.properties?.disabledTools
-    ).not.toHaveProperty('uiFieldType');
     expect(result.current.formSchema.properties?.offeredTools).toEqual(
       expect.objectContaining({ items: { type: 'string' } })
     );

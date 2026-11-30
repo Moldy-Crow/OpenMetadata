@@ -11,6 +11,8 @@
  *  limitations under the License.
  */
 
+import { MCPToolPolicy } from '../generated/api/mcp/mcpToolPolicy';
+import { MCPToolStatus } from '../generated/api/mcp/mcpToolStatus';
 import { OauthClient } from '../generated/api/mcp/oauthClient';
 import { MCPConfiguration } from '../generated/configuration/mcpConfiguration';
 import axiosClient from './axiosClient';
@@ -18,8 +20,8 @@ import axiosClient from './axiosClient';
 /**
  * The MCP server reads its configuration from the `mcpConfiguration` system setting, not from the
  * MCP app entity. These dedicated endpoints are used instead of the generic `/system/settings`
- * route because only they invalidate the settings cache and call `reloadSecuritySystem()`, which
- * is what applies a change without a server restart.
+ * route because only they validate, audit, invalidate the settings cache, and reload the security
+ * system without a server restart.
  */
 export const getMcpConfig = async () => {
   const response = await axiosClient.get<MCPConfiguration>(
@@ -31,6 +33,23 @@ export const getMcpConfig = async () => {
 
 export const getMcpTools = async () => {
   const response = await axiosClient.get<string[]>('/system/mcp/tools');
+
+  return response.data;
+};
+
+export const getMcpToolStatuses = async () => {
+  const response = await axiosClient.get<MCPToolStatus[]>(
+    '/system/mcp/tools/status'
+  );
+
+  return response.data;
+};
+
+export const updateMcpToolPolicy = async (payload: MCPToolPolicy) => {
+  const response = await axiosClient.put<MCPToolPolicy>(
+    '/system/mcp/tools/policy',
+    payload
+  );
 
   return response.data;
 };
