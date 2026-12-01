@@ -18,6 +18,7 @@ import {
 } from '../../../../../../rest/mcpConfigAPI';
 import { getSettingsSource } from '../../../../../../rest/settingConfigAPI';
 import { renderWithQueryClient } from '../../../../../../test/unit/test-utils';
+import McpToolsManagement from '../../../../../platform/settings/mcp/McpToolsManagement/McpToolsManagement';
 import AppConfigForm from './AppConfigForm';
 import McpConfigForm from './McpConfigForm';
 
@@ -27,8 +28,9 @@ jest.mock('react-i18next', () => ({
 
 jest.mock('../../../../../../rest/mcpConfigAPI', () => ({
   getMcpConfig: jest.fn(),
-  getMcpTools: jest.fn().mockResolvedValue(['search_metadata']),
+  getMcpToolStatuses: jest.fn().mockResolvedValue([]),
   updateMcpConfig: jest.fn(),
+  updateMcpToolPolicy: jest.fn(),
 }));
 
 jest.mock('../../../../../../rest/settingConfigAPI', () => ({
@@ -40,6 +42,11 @@ jest.mock('../../../../../../utils/ToastUtils', () => ({
   showErrorToast: jest.fn(),
   showSuccessToast: jest.fn(),
 }));
+
+jest.mock(
+  '../../../../../platform/settings/mcp/McpToolsManagement/McpToolsManagement',
+  () => jest.fn(() => <div data-testid="mcp-tools-management" />)
+);
 
 jest.mock('./AppConfigForm', () =>
   jest.fn(({ appData, onSave }) => (
@@ -59,11 +66,12 @@ const storedConfig = {
   connectionTimeoutSecs: 30,
 };
 
-const renderForm = async () => {
+const renderForm = async (disabled = false) => {
   renderWithQueryClient(
     <McpConfigForm
       showHint
       appData={{ name: 'McpApplication' } as App}
+      disabled={disabled}
       jsonSchema={{ type: 'object' }}
       onCancel={jest.fn()}
     />
@@ -81,7 +89,7 @@ describe('McpConfigForm', () => {
     );
   });
 
-  it('renders the stored MCP settings in the shared app config form', async () => {
+  it('renders the stored MCP settings and the MCP tools management card', async () => {
     await renderForm();
 
     expect(screen.getByTestId('app-config-form')).toHaveTextContent(
@@ -90,8 +98,37 @@ describe('McpConfigForm', () => {
         maxResponseChars: 100000,
       })
     );
+    expect(screen.getByTestId('mcp-tools-management')).toBeInTheDocument();
     expect(AppConfigForm).toHaveBeenLastCalledWith(
       expect.objectContaining({ showHint: true, isReadOnly: false }),
+      expect.anything()
+    );
+    expect(McpToolsManagement).toHaveBeenLastCalledWith(
+      expect.objectContaining({ disabled: false, isManaged: false }),
+      expect.anything()
+    );
+  });
+
+  it('locks both the form and tools card when disabled or when initial fetch fails', async () => {
+    await renderForm(true);
+
+    expect(AppConfigForm).toHaveBeenLastCalledWith(
+      expect.objectContaining({ isReadOnly: true }),
+      expect.anything()
+    );
+    expect(McpToolsManagement).toHaveBeenLastCalledWith(
+      expect.objectContaining({ disabled: true }),
+      expect.anything()
+    );
+
+    (getMcpConfig as jest.Mock).mockRejectedValueOnce({
+      response: { status: 500 },
+    });
+    await renderForm(false);
+
+    expect(screen.getByTestId('mcp-config-retry')).toBeInTheDocument();
+    expect(AppConfigForm).toHaveBeenLastCalledWith(
+      expect.objectContaining({ isReadOnly: true }),
       expect.anything()
     );
   });
