@@ -1936,6 +1936,50 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
     return updater;
   }
 
+  protected EntityUpdater getMutationUpdater(
+      MutationRead<T> read, T updated, Operation operation, ChangeSource changeSource) {
+    return getUpdater(read.entity(), updated, operation, changeSource);
+  }
+
+  private EntityUpdater mutationUpdater(
+      MutationRead<T> read,
+      T updated,
+      Operation operation,
+      ChangeSource source,
+      boolean optimistic) {
+    EntityUpdater updater = getMutationUpdater(read, updated, operation, source);
+    updater.setUseOptimisticLocking(optimistic);
+    return updater;
+  }
+
+  protected MutationRead<T> mutationOriginal(T original) {
+    return MutationRead.ordinary(original);
+  }
+
+  public MutationRead<T> readForMutation(UUID id, Fields fields, Include include) {
+    return MutationRead.ordinary(get(null, id, fields, include, false));
+  }
+
+  public MutationRead<T> findForMutation(String fqn, Include include) {
+    return MutationRead.ordinary(findByNameOrNull(fqn, include));
+  }
+
+  public MutationRead<T> readForMutation(String fqn, Fields fields, Include include) {
+    return MutationRead.ordinary(getByName(null, fqn, fields, include, false));
+  }
+
+  public MutationRead<T> findMutationMatchForImport(T entity) {
+    return MutationRead.ordinary(findMatchForImport(entity));
+  }
+
+  public List<MutationRead<T>> readForMutation(List<UUID> ids, Fields fields, Include include) {
+    return get(null, ids, fields, include).stream().map(MutationRead::ordinary).toList();
+  }
+
+  protected boolean requiresCanonicalImport(T original, T updated) {
+    return false;
+  }
+
   public final T get(UriInfo uriInfo, UUID id, Fields fields) {
     return get(uriInfo, id, fields, NON_DELETED, false);
   }
@@ -4523,11 +4567,13 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
       }
     }
 
+    PutResponse<T> response;
     try (var populateGuard = skipPopulateOnUpsert()) {
-      T original;
+      MutationRead<T> read;
       try (var ignored = phase("upsertFindOriginal")) {
-        original = findByNameOrNull(updated.getFullyQualifiedName(), ALL);
+        read = findForMutation(updated.getFullyQualifiedName(), ALL);
       }
+      T original = read.entity();
       if (original == null) { // If an original entity does not exist then create it, else update
         // Always set impersonatedBy to clear it when null (regular user operations)
         updated.setImpersonatedBy(impersonatedBy);
@@ -4536,12 +4582,15 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
         try (var ignored = phase("upsertCreate")) {
           created = withHref(uriInfo, createNewEntity(updated));
         }
-        return new PutResponse<>(Status.CREATED, created, ENTITY_CREATED);
-      }
-      try (var ignored = phase("upsertUpdate")) {
-        return update(uriInfo, original, updated, updatedBy, impersonatedBy, patchedFields);
+        response = new PutResponse<>(Status.CREATED, created, ENTITY_CREATED);
+      } else {
+        try (var ignored = phase("upsertUpdate")) {
+          response =
+              updateMutation(uriInfo, read, updated, updatedBy, impersonatedBy, patchedFields);
+        }
       }
     }
+    return response;
   }
 
   public PutResponse<T> createOrUpdateForImport(UriInfo uriInfo, T updated, String updatedBy) {
@@ -4551,11 +4600,13 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
 
   public PutResponse<T> createOrUpdateForImport(
       UriInfo uriInfo, T updated, String updatedBy, String impersonatedBy) {
+    PutResponse<T> response;
     try (var populateGuard = skipPopulateOnUpsert()) {
-      T original;
+      MutationRead<T> read;
       try (var ignored = phase("upsertFindOriginalImport")) {
-        original = findByNameOrNull(updated.getFullyQualifiedName(), ALL);
+        read = findForMutation(updated.getFullyQualifiedName(), ALL);
       }
+      T original = read.entity();
       if (original == null) { // If an original entity does not exist then create it, else update
         // Always set impersonatedBy to clear it when null (regular user operations)
         updated.setImpersonatedBy(impersonatedBy);
@@ -4563,12 +4614,125 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
         try (var ignored = phase("upsertCreateImport")) {
           created = withHref(uriInfo, createNewEntity(updated));
         }
-        return new PutResponse<>(Status.CREATED, created, ENTITY_CREATED);
-      }
-      try (var ignored = phase("upsertUpdateImport")) {
-        return updateForImport(uriInfo, original, updated, updatedBy, impersonatedBy);
+        response = new PutResponse<>(Status.CREATED, created, ENTITY_CREATED);
+      } else {
+        try (var ignored = phase("upsertUpdateImport")) {
+          response = updateMutationForImport(uriInfo, read, updated, updatedBy, impersonatedBy);
+        }
       }
     }
+    return response;
+  }
+
+  public record ImportMutation<E>(MutationRead<E> original, E updated) {}
+
+  public PutResponse<T> retryImportMutation(ImportMutation<T> mutation, String updatedBy) {
+    return createOrUpdate(null, mutation.updated(), updatedBy);
+  }
+
+  public List<T> updateMutationsForImport(
+      List<ImportMutation<T>> mutations, String updatedBy, String impersonatedBy) {
+    boolean canonical =
+        mutations.stream()
+            .anyMatch(
+                mutation ->
+                    requiresCanonicalImport(mutation.original().entity(), mutation.updated()));
+    boolean movesDomains =
+        canonical
+            && mutations.stream()
+                .anyMatch(
+                    mutation ->
+                        movesOwnDomains(
+                            mutation.original().entity(),
+                            EntityUpdater.getEntityReferences(mutation.updated().getDomains())));
+    return canonical
+        ? executeInTransaction(
+            () -> {
+              if (movesDomains) {
+                LineageDomainCoordinator.lockDomainMoves();
+              }
+              preserveImportInputs(mutations);
+              return applyImportMutations(mutations, updatedBy, impersonatedBy);
+            })
+        : applyImportMutations(mutations, updatedBy, impersonatedBy);
+  }
+
+  private void preserveImportInputs(List<ImportMutation<T>> mutations) {
+    for (ImportMutation<T> mutation : mutations) {
+      preserveMutationInputs(mutation.original(), mutation.updated());
+    }
+  }
+
+  private void preserveMutationInputs(MutationRead<T> read, T updated) {
+    TokenBuffer originalState = JsonUtils.toTokenBuffer(read.entity());
+    TokenBuffer updatedState = JsonUtils.toTokenBuffer(updated);
+    daoCollection.useHandle(
+        handle ->
+            handle.afterRollback(
+                () -> {
+                  JsonUtils.overwriteFromTokenBuffer(read.entity(), originalState);
+                  JsonUtils.overwriteFromTokenBuffer(updated, updatedState);
+                }));
+  }
+
+  // An outer restore transaction must take the domain guard before hydration fixes MySQL's
+  // snapshot, so lineage commits it waited for remain visible to the updater's rollup move.
+  private <R> R executeMutationWrite(
+      MutationRead<T> read, T updated, boolean importMode, Supplier<R> work) {
+    List<EntityReference> written =
+        importMode
+            ? EntityUpdater.getEntityReferences(updated.getDomains())
+            : writtenDomains(
+                read.entity(),
+                updated,
+                Operation.PUT,
+                Boolean.TRUE.equals(authorOf(updated.getUpdatedBy()).getIsBot()));
+    boolean movesDomains = movesOwnDomains(read.entity(), written);
+    return executeEntityWrite(
+        List.of(read.entity()),
+        () -> {
+          if (movesDomains) {
+            LineageDomainCoordinator.lockDomainMoves();
+          }
+          preserveMutationInputs(read, updated);
+          return work.get();
+        });
+  }
+
+  private boolean movesOwnDomains(T original, List<EntityReference> written) {
+    return supportsDomains
+        && written != null
+        && !EntityUpdater.ownDomainIds(original.getDomains())
+            .equals(EntityUpdater.ownDomainIds(written));
+  }
+
+  private List<T> applyImportMutations(
+      List<ImportMutation<T>> mutations, String updatedBy, String impersonatedBy) {
+    List<T> results = new ArrayList<>(Collections.nCopies(mutations.size(), null));
+    List<T> originals = new ArrayList<>();
+    List<T> updates = new ArrayList<>();
+    List<Integer> deferred = new ArrayList<>();
+    for (int i = 0; i < mutations.size(); i++) {
+      ImportMutation<T> mutation = mutations.get(i);
+      if (requiresCanonicalImport(mutation.original().entity(), mutation.updated())) {
+        results.set(
+            i,
+            updateMutationForImport(
+                    null, mutation.original(), mutation.updated(), updatedBy, impersonatedBy)
+                .getEntity());
+      } else {
+        deferred.add(i);
+        originals.add(mutation.original().entity());
+        updates.add(mutation.updated());
+      }
+    }
+    if (!updates.isEmpty()) {
+      List<T> saved = updateManyEntitiesForImport(originals, updates, updatedBy, impersonatedBy);
+      for (int i = 0; i < deferred.size(); i++) {
+        results.set(deferred.get(i), saved.get(i));
+      }
+    }
+    return results;
   }
 
   /**
@@ -4583,18 +4747,19 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
   public List<PutResponse<T>> createOrUpdateBatchForImport(List<T> entities, String updatedBy) {
     List<T> toCreate = new ArrayList<>();
     List<T> toUpdate = new ArrayList<>();
-    List<T> originals = new ArrayList<>();
+    List<ImportMutation<T>> mutations = new ArrayList<>();
     List<PutResponse<T>> responses = new ArrayList<>();
 
     try (var populateGuard = skipPopulateOnUpsert()) {
       // Separate entities into creates vs updates
       for (T entity : entities) {
-        T original = findByNameOrNull(entity.getFullyQualifiedName(), ALL);
+        MutationRead<T> read = findMutationMatchForImport(entity);
+        T original = read.entity();
         if (original == null) {
           toCreate.add(entity);
         } else {
           toUpdate.add(entity);
-          originals.add(original);
+          mutations.add(new ImportMutation<>(read, entity));
         }
       }
 
@@ -4608,13 +4773,14 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
 
       // Batch update existing entities
       if (!toUpdate.isEmpty()) {
-        List<T> updated = updateManyEntitiesForImport(originals, toUpdate, updatedBy);
+        List<T> updated =
+            updateMutationsForImport(
+                mutations, updatedBy, ImpersonationContext.getImpersonatedBy());
         for (T entity : updated) {
           responses.add(new PutResponse<>(Status.OK, entity, ENTITY_UPDATED));
         }
       }
     }
-
     return responses;
   }
 
@@ -4665,10 +4831,21 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
   @Transaction
   public List<T> updateManyEntitiesForImport(
       List<T> originals, List<T> updates, String updatedBy, String impersonatedBy) {
-    if (updates == null || updates.isEmpty()) {
-      return updates;
+    List<ImportMutation<T>> mutations = new ArrayList<>();
+    boolean canonical = false;
+    for (int i = 0; updates != null && i < updates.size(); i++) {
+      mutations.add(new ImportMutation<>(mutationOriginal(originals.get(i)), updates.get(i)));
+      canonical |= requiresCanonicalImport(originals.get(i), updates.get(i));
     }
+    return updates == null || updates.isEmpty()
+        ? updates
+        : canonical
+            ? updateMutationsForImport(mutations, updatedBy, impersonatedBy)
+            : storeManyImportedEntities(originals, updates, updatedBy, impersonatedBy);
+  }
 
+  private List<T> storeManyImportedEntities(
+      List<T> originals, List<T> updates, String updatedBy, String impersonatedBy) {
     // 1. Batch lock manager check
     checkModificationsAllowed(updates);
     authorizeImportedDomains(originals, updates, ChangeActor.recorded(updatedBy, impersonatedBy));
@@ -5081,14 +5258,30 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
       String impersonatedBy,
       Set<String> patchedFields) {
     return updateInternal(
-        uriInfo, original, updated, updatedBy, impersonatedBy, false, patchedFields);
+        uriInfo,
+        mutationOriginal(original),
+        updated,
+        updatedBy,
+        impersonatedBy,
+        false,
+        patchedFields);
+  }
+
+  public final PutResponse<T> updateMutation(
+      UriInfo uriInfo,
+      MutationRead<T> read,
+      T updated,
+      String updatedBy,
+      String impersonatedBy,
+      Set<String> patchedFields) {
+    return updateInternal(uriInfo, read, updated, updatedBy, impersonatedBy, false, patchedFields);
   }
 
   public final PutResponse<T> updateIfCurrent(
       UriInfo uriInfo, T original, T updated, String updatedBy) {
     return updateInternal(
         uriInfo,
-        original,
+        mutationOriginal(original),
         updated,
         updatedBy,
         ImpersonationContext.getImpersonatedBy(),
@@ -5104,17 +5297,24 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
       String impersonatedBy,
       boolean requireCurrentVersion) {
     return updateInternal(
-        uriInfo, original, updated, updatedBy, impersonatedBy, requireCurrentVersion, null);
+        uriInfo,
+        mutationOriginal(original),
+        updated,
+        updatedBy,
+        impersonatedBy,
+        requireCurrentVersion,
+        null);
   }
 
   private PutResponse<T> updateInternal(
       UriInfo uriInfo,
-      T original,
+      MutationRead<T> read,
       T updated,
       String updatedBy,
       String impersonatedBy,
       boolean requireCurrentVersion,
       Set<String> patchedFields) {
+    T original = read.entity();
     // Get all the fields in the original entity that can be updated during PUT operation
     try (var ignored = phase("putHydrateOriginal")) {
       setFieldsInternal(original, putFields);
@@ -5130,8 +5330,7 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
         admit(original, updated, ChangeActor.recorded(updatedBy, impersonatedBy), Edit.put());
     return staged
         .map(change -> stagedPutResponse(uriInfo, original, change))
-        .orElseGet(
-            () -> putAndStore(uriInfo, original, updated, requireCurrentVersion, patchedFields));
+        .orElseGet(() -> putAndStore(uriInfo, read, updated, requireCurrentVersion, patchedFields));
   }
 
   private PutResponse<T> stagedPutResponse(UriInfo uriInfo, T original, StagedChange change) {
@@ -5142,23 +5341,25 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
 
   private PutResponse<T> putAndStore(
       UriInfo uriInfo,
-      T original,
+      MutationRead<T> read,
       T updated,
       boolean requireCurrentVersion,
       Set<String> patchedFields) {
+    T original = read.entity();
     Supplier<PutResponse<T>> write =
-        () -> applyPut(uriInfo, original, updated, requireCurrentVersion, patchedFields);
+        () -> applyPut(uriInfo, read, updated, requireCurrentVersion, patchedFields);
     return Boolean.TRUE.equals(original.getDeleted())
-        ? executeEntityWrite(List.of(original), write)
+        ? executeMutationWrite(read, updated, false, write)
         : write.get();
   }
 
   private PutResponse<T> applyPut(
       UriInfo uriInfo,
-      T original,
+      MutationRead<T> read,
       T updated,
       boolean requireCurrentVersion,
       Set<String> patchedFields) {
+    T original = read.entity();
     // If the entity state is soft-deleted, recursively undelete the entity and it's children
     if (Boolean.TRUE.equals(original.getDeleted())) {
       try (var ignored = phase("putRestoreEntity")) {
@@ -5171,9 +5372,7 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
     // rest), so a partial-entity load-mutate-store can edit a single field without wiping the
     // relationship-backed collections the loader never populated.
     EntityUpdater entityUpdater =
-        requireCurrentVersion
-            ? getUpdater(original, updated, Operation.PUT, null, true)
-            : getUpdater(original, updated, Operation.PUT, null);
+        mutationUpdater(read, updated, Operation.PUT, null, requireCurrentVersion);
     entityUpdater.setPatchedFields(patchedFields);
     try (var ignored = phase("putEntityUpdate")) {
       if (requireCurrentVersion) {
@@ -5200,6 +5399,14 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
 
   public final PutResponse<T> updateForImport(
       UriInfo uriInfo, T original, T updated, String updatedBy, String impersonatedBy) {
+    return updateMutationForImport(
+        uriInfo, mutationOriginal(original), updated, updatedBy, impersonatedBy);
+  }
+
+  public final PutResponse<T> updateMutationForImport(
+      UriInfo uriInfo, MutationRead<T> read, T updated, String updatedBy, String impersonatedBy) {
+    checkModificationsAllowed(List.of(updated));
+    T original = read.entity();
     // Get all the fields in the original entity that can be updated during PUT operation
     try (var ignored = phase("putHydrateOriginalImport")) {
       setFieldsInternal(original, putFields);
@@ -5218,10 +5425,18 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
             Edit.importUpdate());
     return staged
         .map(change -> stagedPutResponse(uriInfo, original, change))
-        .orElseGet(() -> putForImportAndStore(uriInfo, original, updated));
+        .orElseGet(() -> importAndStore(uriInfo, read, updated));
   }
 
-  private PutResponse<T> putForImportAndStore(UriInfo uriInfo, T original, T updated) {
+  private PutResponse<T> importAndStore(UriInfo uriInfo, MutationRead<T> read, T updated) {
+    Supplier<PutResponse<T>> write = () -> putForImportAndStore(uriInfo, read, updated);
+    return Boolean.TRUE.equals(read.entity().getDeleted())
+        ? executeMutationWrite(read, updated, true, write)
+        : write.get();
+  }
+
+  private PutResponse<T> putForImportAndStore(UriInfo uriInfo, MutationRead<T> read, T updated) {
+    T original = read.entity();
     // If the entity state is soft-deleted, recursively undelete the entity and it's children
     if (Boolean.TRUE.equals(original.getDeleted())) {
       try (var ignored = phase("putRestoreEntityImport")) {
@@ -5230,7 +5445,7 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
     }
 
     // Update the attributes and relationships of an entity
-    EntityUpdater entityUpdater = getUpdater(original, updated, Operation.PUT, null);
+    EntityUpdater entityUpdater = getMutationUpdater(read, updated, Operation.PUT, null);
     try (var ignored = phase("putEntityUpdateImport")) {
       entityUpdater.updateForImport();
     }
@@ -5295,10 +5510,11 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
     final Set<String> patchedFieldNames = JsonUtils.extractPatchedFields(patch);
 
     // Get only the fields relevant to this patch operation
-    T original;
+    MutationRead<T> read;
     try (var ignored = phase("patchLoadOriginal")) {
-      original = get(null, id, patchFields, NON_DELETED, false);
+      read = readForMutation(id, patchFields, NON_DELETED);
     }
+    T original = read.entity();
 
     // Validate ETag if If-Match header is provided
     boolean useOptimisticLocking = ifMatchHeader != null && !ifMatchHeader.isEmpty();
@@ -5315,7 +5531,7 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
     // Apply JSON patch to the original entity to get the updated entity
     return withInheritedTags(
         patchCommonWithOptimisticLocking(
-            original,
+            read,
             patch,
             patchedFieldNames,
             actor,
@@ -5382,10 +5598,11 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
     final Set<String> patchedFieldNames = JsonUtils.extractPatchedFields(patch);
 
     // Get only the fields relevant to this patch operation
-    T original;
+    MutationRead<T> read;
     try (var ignored = phase("patchLoadOriginalByName")) {
-      original = getByName(null, fqn, patchFields, NON_DELETED, false);
+      read = readForMutation(fqn, patchFields, NON_DELETED);
     }
+    T original = read.entity();
 
     // Validate ETag if If-Match header is provided
     boolean useOptimisticLocking = ifMatchHeader != null && !ifMatchHeader.isEmpty();
@@ -5402,7 +5619,7 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
     // Apply JSON patch to the original entity to get the updated entity
     return withInheritedTags(
         patchCommonWithOptimisticLocking(
-            original,
+            read,
             patch,
             patchedFieldNames,
             actor,
@@ -5429,7 +5646,7 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
   }
 
   private PatchResponse<T> patchCommonWithOptimisticLocking(
-      T original,
+      MutationRead<T> read,
       JsonPatch patch,
       Set<String> patchedFieldNames,
       ChangeActor actor,
@@ -5437,6 +5654,7 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
       ChangeSource changeSource,
       boolean useOptimisticLocking,
       ApprovedApplication approval) {
+    T original = read.entity();
     // An approved change was checked when it was requested, as admitOrVerify does below.
     if (approval == null) {
       authorizePatchBeforeApply(original, patch, actor);
@@ -5449,7 +5667,7 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
         .orElseGet(
             () ->
                 patchAndStore(
-                    original,
+                    read,
                     updated,
                     patchedFieldNames,
                     uriInfo,
@@ -5465,8 +5683,12 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
    * approval gating included.
    */
   final PatchResponse<T> patch(T original, JsonPatch patch, ChangeActor actor) {
+    return patchMutation(mutationOriginal(original), patch, actor);
+  }
+
+  final PatchResponse<T> patchMutation(MutationRead<T> read, JsonPatch patch, ChangeActor actor) {
     return patchCommonWithOptimisticLocking(
-        original, patch, JsonUtils.extractPatchedFields(patch), actor, null, null, false, null);
+        read, patch, JsonUtils.extractPatchedFields(patch), actor, null, null, false, null);
   }
 
   /**
@@ -5671,10 +5893,17 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
    * requests (#37892).
    */
   public final PatchResponse<T> applyApprovedChange(ApprovedApplication approval, JsonPatch patch) {
-    T original = get(null, approval.entityId(), patchFields, NON_DELETED, false);
+    return applyApprovedChange(approval, patch, new MutationRead.Replay());
+  }
+
+  public final PatchResponse<T> applyApprovedChange(
+      ApprovedApplication approval, JsonPatch patch, MutationRead.Replay replay) {
+    MutationRead<T> read =
+        replay.retain(readForMutation(approval.entityId(), patchFields, NON_DELETED));
+    T original = read.entity();
     PatchResponse<T> response =
         patchCommonWithOptimisticLocking(
-            original,
+            read,
             patch,
             JsonUtils.extractPatchedFields(patch),
             ChangeActor.recorded(approval.requestedBy(), null),
@@ -5691,7 +5920,7 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
   }
 
   private PatchResponse<T> patchAndStore(
-      T original,
+      MutationRead<T> read,
       T updated,
       Set<String> patchedFieldNames,
       UriInfo uriInfo,
@@ -5702,12 +5931,12 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
     EntityUpdater entityUpdater;
     try (var ignored = phase("patchEntityUpdate")) {
       if (useOptimisticLocking) {
-        entityUpdater = getUpdater(original, updated, Operation.PATCH, changeSource, true);
+        entityUpdater = mutationUpdater(read, updated, Operation.PATCH, changeSource, true);
         entityUpdater.setPatchedFields(patchedFieldNames);
         entityUpdater.setApprovedChange(approvedChange);
         entityUpdater.updateWithOptimisticLocking();
       } else {
-        entityUpdater = getUpdater(original, updated, Operation.PATCH, changeSource);
+        entityUpdater = getMutationUpdater(read, updated, Operation.PATCH, changeSource);
         entityUpdater.setPatchedFields(patchedFieldNames);
         entityUpdater.setApprovedChange(approvedChange);
         entityUpdater.update();
@@ -9451,7 +9680,7 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
           mutator.accept(updated);
         }
         EntityUpdater updater = getUpdater(original, updated, op, null);
-        updater.updateWithDeferredStore();
+        updater.updateLifecycleWithDeferredStore();
         updaters.add(updater);
       }
     }
@@ -11679,8 +11908,7 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
      * ADR:2026-11-26-domain-lineage-rollup-writers-lock-guard-rows-in-one-order
      */
     private boolean movesOwnDomains(final boolean importMode) {
-      final List<EntityReference> written = supportsDomains ? domainsWritten(importMode) : null;
-      return written != null && !ownDomainIds(original.getDomains()).equals(ownDomainIds(written));
+      return EntityRepository.this.movesOwnDomains(original, domainsWritten(importMode));
     }
 
     private List<EntityReference> domainsWritten(final boolean importMode) {
@@ -11802,6 +12030,7 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
     }
 
     private void flushUpdateBody(boolean useOptimisticStore, boolean importMode) {
+      beforeEntityMutation();
       boolean consolidateChanges;
       try (var ignored = phase("entityUpdateConsolidate")) {
         consolidateChanges = consolidateChanges(original, updated, operation);
@@ -11917,6 +12146,16 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
      */
     @Transaction
     public final void updateWithDeferredStore() {
+      beforeDeferredMutation();
+      updateDeferredInternal();
+    }
+
+    private void updateLifecycleWithDeferredStore() {
+      beforeDeferredLifecycleMutation();
+      updateDeferredInternal();
+    }
+
+    private void updateDeferredInternal() {
       heldTerms = holdUnapprovedGlossaryTerms();
       heldBy = updated.getUpdatedBy();
       changeDescription = new ChangeDescription();
@@ -12172,6 +12411,17 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
         updateChangeSummary();
       }
     }
+
+    /**
+     * Runs inside the canonical transaction before generic tags or entity-specific fields change.
+     * {@link #updateWithDeferredStore()} bypasses this hook; subclasses requiring it for bulk writes
+     * must route those writes through {@code requiresAtomicBulkUpdate}.
+     */
+    protected void beforeEntityMutation() {}
+
+    protected void beforeDeferredMutation() {}
+
+    protected void beforeDeferredLifecycleMutation() {}
 
     protected void entitySpecificUpdate(boolean consolidatingChanges) {
       // Default implementation. Override this to add any entity specific field updates
@@ -15872,6 +16122,89 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
     return false;
   }
 
+  protected boolean requiresAtomicBulkUpdate(T original, T updated) {
+    return false;
+  }
+
+  private EntityUpdater prepareBulkPutUpdater(
+      T original, T entity, String userName, boolean overrideMetadata) {
+    return prepareBulkPutUpdater(mutationOriginal(original), entity, userName, overrideMetadata);
+  }
+
+  private EntityUpdater prepareBulkPutUpdater(
+      MutationRead<T> read, T entity, String userName, boolean overrideMetadata) {
+    T original = read.entity();
+    EntityUtil.recordWriter(entity, userName);
+    entity.setUpdatedAt(System.currentTimeMillis());
+    ChangeActor actor = ChangeActor.recorded(userName, entity.getImpersonatedBy());
+    authorizeDomainWrite(original, entity, actor, Edit.Kind.PUT);
+    authorizeUserWrite(original, entity, actor, Edit.bulkPut(overrideMetadata));
+    evaluatePutRulesDeferredUntilInherited(original, entity);
+    if (Boolean.TRUE.equals(original.getDeleted())) {
+      restoreEntity(userName, original.getId());
+    }
+    EntityUpdater updater = getMutationUpdater(read, entity, Operation.PUT, null);
+    updater.setOverrideMetadata(overrideMetadata);
+    return updater;
+  }
+
+  private EntityUpdater atomicBulkUpdate(T entity, String userName, boolean overrideMetadata) {
+    if (lockManager != null) {
+      lockManager.checkModificationAllowed(entity);
+    }
+    MutationRead<T> read = findForMutation(entity.getFullyQualifiedName(), ALL);
+    if (read.entity() == null) {
+      throw new EntityNotFoundException("Entity not found: " + entity.getFullyQualifiedName());
+    }
+    EntityUtil.recordWriter(entity, userName);
+    return executeMutationWrite(
+        read,
+        entity,
+        false,
+        () -> {
+          setFieldsInternal(read.entity(), putFields);
+          EntityUpdater updater = prepareBulkPutUpdater(read, entity, userName, overrideMetadata);
+          updater.update();
+          setInheritedFields(entity, getBulkUpdateInheritanceFields());
+          return updater;
+        });
+  }
+
+  private void updateAtomicBulkEntities(
+      List<T> entities,
+      String userName,
+      boolean overrideMetadata,
+      List<BulkResponse> successRequests,
+      List<BulkResponse> failedRequests,
+      List<Long> latencies) {
+    for (T entity : entities) {
+      long started = System.nanoTime();
+      try {
+        EntityUpdater updater = atomicBulkUpdate(entity, userName, overrideMetadata);
+        createChangeEventForBulkOperation(entity, updater.getChangeType(), userName);
+        successRequests.add(
+            new BulkResponse()
+                .withRequest(entity.getFullyQualifiedName())
+                .withStatus(Status.OK.getStatusCode()));
+        recordEntityMetrics(entityType, System.nanoTime() - started, 0, true);
+      } catch (AuthorizationException e) {
+        failedRequests.add(
+            new BulkResponse()
+                .withRequest(entity.getFullyQualifiedName())
+                .withStatus(Status.FORBIDDEN.getStatusCode())
+                .withMessage(e.getMessage()));
+      } catch (Exception e) {
+        failedRequests.add(
+            new BulkResponse()
+                .withRequest(entity.getFullyQualifiedName())
+                .withStatus(Status.BAD_REQUEST.getStatusCode())
+                .withMessage(e.getMessage()));
+      } finally {
+        latencies.add(System.nanoTime() - started);
+      }
+    }
+  }
+
   private void bulkUpdateEntities(
       UriInfo uriInfo,
       List<T> updateEntities,
@@ -15922,6 +16255,29 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
         entitiesToProcess.add(entity);
       }
     }
+    Set<String> atomicFqns =
+        entitiesToProcess.stream()
+            .filter(
+                entity ->
+                    requiresAtomicBulkUpdate(
+                        existingByFqn.get(entity.getFullyQualifiedName()), entity))
+            .map(T::getFullyQualifiedName)
+            .collect(Collectors.toSet());
+    List<T> atomicEntities =
+        entitiesToProcess.stream()
+            .filter(entity -> atomicFqns.contains(entity.getFullyQualifiedName()))
+            .toList();
+    updateAtomicBulkEntities(
+        atomicEntities,
+        userName,
+        overrideMetadata,
+        successRequests,
+        failedRequests,
+        entityLatenciesNanos);
+    entitiesToProcess =
+        entitiesToProcess.stream()
+            .filter(entity -> !atomicFqns.contains(entity.getFullyQualifiedName()))
+            .toList();
     if (entitiesToProcess.isEmpty()) return;
 
     // Hydrate only the originals of entities that still need a full diff.
@@ -15967,19 +16323,8 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
               updateFrequencyByFqn.getOrDefault(fqn, 0) > 1
                   ? JsonUtils.deepCopy(hydratedOriginal, entityClass)
                   : hydratedOriginal;
-          EntityUtil.recordWriter(entity, userName);
-          entity.setUpdatedAt(System.currentTimeMillis());
-          final ChangeActor actor = ChangeActor.recorded(userName, entity.getImpersonatedBy());
-          authorizeDomainWrite(original, entity, actor, Edit.Kind.PUT);
-          authorizeUserWrite(original, entity, actor, Edit.bulkPut(overrideMetadata));
-
-          evaluatePutRulesDeferredUntilInherited(original, entity);
-          if (Boolean.TRUE.equals(original.getDeleted())) {
-            restoreEntity(entity.getUpdatedBy(), original.getId());
-          }
-
-          EntityUpdater updater = getUpdater(original, entity, Operation.PUT, null);
-          updater.setOverrideMetadata(overrideMetadata);
+          EntityUpdater updater =
+              prepareBulkPutUpdater(original, entity, userName, overrideMetadata);
           updater.updateWithDeferredStore();
           updaters.add(updater);
         } catch (AuthorizationException e) {
