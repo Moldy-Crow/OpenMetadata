@@ -41,7 +41,9 @@ import org.openmetadata.service.search.opensearch.dataInsightAggregator.OpenSear
 import org.openmetadata.service.search.opensearch.dataInsightAggregator.OpenSearchPageViewsByEntitiesAggregator;
 import org.openmetadata.service.search.opensearch.dataInsightAggregator.OpenSearchUnusedAssetsAggregator;
 import org.openmetadata.service.search.opensearch.dataInsightAggregator.QueryCostRecordsAggregator;
+import org.openmetadata.service.search.security.PrivateSearchFields;
 import org.openmetadata.service.search.security.RBACConditionEvaluator;
+import org.openmetadata.service.security.listaccess.AccessScope;
 import org.openmetadata.service.security.policyevaluator.SubjectContext;
 import os.org.opensearch.client.json.JsonData;
 import os.org.opensearch.client.opensearch.OpenSearchClient;
@@ -74,19 +76,14 @@ public class OpenSearchDataInsightAggregatorManager implements DataInsightAggreg
 
   @Override
   public DataInsightCustomChartResultList buildDIChart(
-      @NotNull DataInsightCustomChart diChart, long start, long end, boolean live)
-      throws IOException {
-    return buildDIChart(diChart, start, end, live, null);
-  }
-
-  @Override
-  public DataInsightCustomChartResultList buildDIChart(
       @NotNull DataInsightCustomChart diChart,
       long start,
       long end,
       boolean live,
-      SubjectContext caller)
+      AccessScope scope)
       throws IOException {
+    SubjectContext caller = scope.subjectOrNull();
+    PrivateSearchFields.refuseReferences(caller, diChart, live);
     if (!isClientAvailable) {
       LOG.error("OpenSearch client is not available. Cannot build DI chart.");
       return null;

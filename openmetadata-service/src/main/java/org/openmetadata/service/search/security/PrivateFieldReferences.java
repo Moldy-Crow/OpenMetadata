@@ -22,13 +22,16 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -40,6 +43,7 @@ import java.util.stream.Collectors;
 final class PrivateFieldReferences {
   private static final String EMAIL = "email";
   private static final List<String> EMAIL_FIELDS = List.of(EMAIL, EMAIL + ".keyword");
+  private static final Pattern MODIFIER_NUMBER = Pattern.compile("[0-9]+(?:\\.[0-9]+)?");
   private static final String WILDCARD = "*";
   private static final Set<String> FIELD_PARAMETERS =
       Set.of("field", "fields", "default_field", "path");
@@ -59,6 +63,17 @@ final class PrivateFieldReferences {
           .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
   private PrivateFieldReferences() {}
+
+  private static boolean isDoubleBooleanOperator(String query, int idx) {
+    return idx + 1 < query.length()
+        && ((query.charAt(idx) == '&' && query.charAt(idx + 1) == '&')
+            || (query.charAt(idx) == '|' && query.charAt(idx + 1) == '|'));
+  }
+
+  private static int endOfModifierNumber(String query, int start) {
+    Matcher number = MODIFIER_NUMBER.matcher(query).region(start, query.length());
+    return number.lookingAt() ? number.end() : start;
+  }
 
   /** Whether a field name or field pattern, boosted or not ({@code email^2}), covers a private one. */
   static boolean isPrivateField(String fieldOrPattern) {
@@ -104,6 +119,19 @@ final class PrivateFieldReferences {
   /** The fields a Lucene query string names, as {@link LuceneFieldNames} reads them. */
   static List<String> luceneFieldNames(String query) {
     return nullOrEmpty(query) ? List.of() : new LuceneFieldNames(query).read();
+  }
+
+  /**
+   * Whether a Lucene query string contains any search clause not scoped to an explicit field
+   * (including mixed {@code name:foo OR "bar"}, colons inside quoted phrases, unqualified ranges,
+   * or malformed syntax that fails closed). Standalone {@code *} and {@code *:*} are allowed.
+   */
+  static boolean hasUnqualifiedLuceneClause(String query) {
+    boolean unqualified = false;
+    if (!nullOrEmpty(query) && !query.isBlank()) {
+      unqualified = new LuceneClauseQualifier(query).hasUnqualifiedClause();
+    }
+    return unqualified;
   }
 
   /**
@@ -216,12 +244,19 @@ final class PrivateFieldReferences {
     }
 
     private void readUnquoted(char character) {
+      boolean doubleOperator = isDoubleBooleanOperator(query, position);
       if (Character.isWhitespace(character)) {
         endTerm();
       } else if (TERM_ENDS.indexOf(character) >= 0
+          || doubleOperator
           || (term.isEmpty() && PREFIX_OPERATORS.indexOf(character) >= 0)) {
         endTerm();
         termBeforeSpace = null;
+        if (character == '^' || character == '~') {
+          position = endOfModifierNumber(query, position + 1) - 1;
+        } else if (doubleOperator) {
+          position++;
+        }
       } else {
         term.append(character);
       }
@@ -334,6 +369,215 @@ final class PrivateFieldReferences {
           && (after == query.length()
               || Character.isWhitespace(query.charAt(after))
               || query.charAt(after) == ')');
+    }
+  }
+
+  /**
+   * Verifies every search clause in a Lucene query string carries an explicit field prefix (either
+   * directly as {@code field:value} or via a field-qualified group {@code field:(a OR b)}). Any
+   * unqualified term, phrase, regex, range, or malformed syntax returns {@code true} (fail-closed).
+   */
+  private static final class LuceneClauseQualifier {
+    private static final Set<String> BOOLEAN_OPERATORS = Set.of("AND", "OR", "NOT");
+    private static final String PREFIX_OPERATORS = "+-!";
+    private static final String DELIMITERS = "():\"/[]{}^~!";
+    private static final char ESCAPE = '\\';
+
+    private final String query;
+    private final Deque<Boolean> groupQualifiedStack = new ArrayDeque<>();
+    private int position;
+    private boolean expectingFieldValue;
+    private boolean unqualified;
+
+    private LuceneClauseQualifier(String query) {
+      this.query = query;
+    }
+
+    private boolean hasUnqualifiedClause() {
+      while (position < query.length() && !unqualified) {
+        skipWhitespace();
+        if (position < query.length()) {
+          readNextToken();
+        }
+      }
+      return unqualified || expectingFieldValue || !groupQualifiedStack.isEmpty();
+    }
+
+    private void readNextToken() {
+      char ch = query.charAt(position);
+      if (ch == '(') {
+        boolean qualifiedGroup = expectingFieldValue || isInsideQualifiedGroup();
+        groupQualifiedStack.push(qualifiedGroup);
+        expectingFieldValue = false;
+        position++;
+      } else if (ch == ')') {
+        if (expectingFieldValue || groupQualifiedStack.isEmpty()) {
+          unqualified = true;
+        } else {
+          groupQualifiedStack.pop();
+          position++;
+          skipOptionalModifier();
+        }
+      } else if (ch == '"' || ch == '/') {
+        readQuotedOrRegex(ch);
+      } else if (ch == '[' || ch == '{') {
+        readRange();
+      } else if (isDoubleBooleanOperator(query, position)) {
+        if (expectingFieldValue) {
+          unqualified = true;
+        } else {
+          position += 2;
+        }
+      } else if (PREFIX_OPERATORS.indexOf(ch) >= 0) {
+        if (expectingFieldValue) {
+          unqualified = true;
+        } else {
+          position++;
+        }
+      } else if (ch == ':') {
+        unqualified = true;
+      } else {
+        readBareTerm();
+      }
+    }
+
+    private void readQuotedOrRegex(char delimiter) {
+      boolean qualified = expectingFieldValue || isInsideQualifiedGroup();
+      expectingFieldValue = false;
+      position++;
+      boolean closed = false;
+      while (position < query.length() && !closed) {
+        char ch = query.charAt(position);
+        if (ch == ESCAPE) {
+          position += 2;
+        } else if (ch == delimiter) {
+          closed = true;
+          position++;
+        } else {
+          position++;
+        }
+      }
+      if (!closed || !qualified) {
+        unqualified = true;
+      } else {
+        skipOptionalModifier();
+      }
+    }
+
+    private void readRange() {
+      boolean qualified = expectingFieldValue || isInsideQualifiedGroup();
+      expectingFieldValue = false;
+      position++;
+      boolean closed = false;
+      while (position < query.length() && !closed) {
+        char ch = query.charAt(position);
+        if (ch == ESCAPE) {
+          position += 2;
+        } else if (ch == '"') {
+          position++;
+          boolean quoteClosed = false;
+          while (position < query.length() && !quoteClosed) {
+            if (query.charAt(position) == ESCAPE) {
+              position += 2;
+            } else if (query.charAt(position) == '"') {
+              quoteClosed = true;
+              position++;
+            } else {
+              position++;
+            }
+          }
+          if (!quoteClosed) {
+            unqualified = true;
+            closed = true;
+          }
+        } else if (ch == ']' || ch == '}') {
+          closed = true;
+          position++;
+        } else {
+          position++;
+        }
+      }
+      if (!closed || !qualified) {
+        unqualified = true;
+      } else {
+        skipOptionalModifier();
+      }
+    }
+
+    private void readBareTerm() {
+      StringBuilder token = new StringBuilder();
+      boolean trailingEscape = false;
+      while (position < query.length() && !trailingEscape) {
+        char ch = query.charAt(position);
+        if (ch == ESCAPE) {
+          if (position + 1 >= query.length()) {
+            trailingEscape = true;
+          } else {
+            token.append(ch).append(query.charAt(position + 1));
+            position += 2;
+          }
+        } else if (Character.isWhitespace(ch)
+            || DELIMITERS.indexOf(ch) >= 0
+            || isDoubleBooleanOperator(query, position)) {
+          break;
+        } else {
+          token.append(ch);
+          position++;
+        }
+      }
+      if (trailingEscape || token.isEmpty()) {
+        unqualified = true;
+      } else {
+        classifyBareTerm(token.toString());
+      }
+    }
+
+    private void classifyBareTerm(String rawToken) {
+      int saved = position;
+      skipWhitespace();
+      boolean followedByColon = position < query.length() && query.charAt(position) == ':';
+      if (followedByColon) {
+        if (expectingFieldValue) {
+          unqualified = true;
+        } else {
+          position++;
+          expectingFieldValue = true;
+        }
+      } else {
+        position = saved;
+        if (expectingFieldValue) {
+          expectingFieldValue = false;
+          skipOptionalModifier();
+        } else if (isInsideQualifiedGroup()) {
+          skipOptionalModifier();
+        } else if (!BOOLEAN_OPERATORS.contains(rawToken) && !WILDCARD.equals(rawToken)) {
+          unqualified = true;
+        } else {
+          skipOptionalModifier();
+        }
+      }
+    }
+
+    private void skipOptionalModifier() {
+      while (position < query.length()
+          && (query.charAt(position) == '^' || query.charAt(position) == '~')) {
+        char modifier = query.charAt(position++);
+        int end = endOfModifierNumber(query, position);
+        if (modifier == '^' && end == position) {
+          unqualified = true;
+        }
+        position = end;
+      }
+    }
+
+    private void skipWhitespace() {
+      while (position < query.length() && Character.isWhitespace(query.charAt(position))) {
+        position++;
+      }
+    }
+
+    private boolean isInsideQualifiedGroup() {
+      return !groupQualifiedStack.isEmpty() && Boolean.TRUE.equals(groupQualifiedStack.peek());
     }
   }
 }

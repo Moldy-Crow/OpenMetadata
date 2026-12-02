@@ -130,6 +130,7 @@ import org.openmetadata.service.search.vector.VectorEmbeddingHandler;
 import org.openmetadata.service.search.vector.VectorIndexService;
 import org.openmetadata.service.search.vector.VectorSearchQueryBuilder;
 import org.openmetadata.service.search.vector.client.EmbeddingClient;
+import org.openmetadata.service.security.listaccess.AccessScope;
 import org.openmetadata.service.security.policyevaluator.SubjectContext;
 
 class SearchRepositoryBehaviorTest {
@@ -2141,12 +2142,13 @@ class SearchRepositoryBehaviorTest {
             Map.of(Entity.TABLE, TABLE_MAPPING, Entity.TABLE_COLUMN, COLUMN_MAPPING), "cluster");
     AggregationRequest aggregation = new AggregationRequest().withIndex("column_search_index");
 
+    SubjectContext reader = mock(SubjectContext.class);
     Response search;
     Response aggregate;
     try (MockedStatic<SettingsCache> settingsCache = columnIndexing(false)) {
-      search = repo.search(new SearchRequest().withIndex(Entity.TABLE_COLUMN), null);
-      aggregate = repo.aggregate(aggregation, null);
-      repo.search(new SearchRequest().withIndex(Entity.TABLE), null);
+      search = repo.search(new SearchRequest().withIndex(Entity.TABLE_COLUMN), reader);
+      aggregate = repo.aggregate(aggregation, reader);
+      repo.search(new SearchRequest().withIndex(Entity.TABLE), reader);
     }
 
     for (Response response : List.of(search, aggregate)) {
@@ -2157,7 +2159,7 @@ class SearchRepositoryBehaviorTest {
     }
     verify(searchClient, never())
         .search(eq(new SearchRequest().withIndex(Entity.TABLE_COLUMN)), any());
-    verify(searchClient, never()).aggregate(aggregation, null);
+    verify(searchClient, never()).aggregate(eq(aggregation), any());
     verify(searchClient).search(eq(new SearchRequest().withIndex(Entity.TABLE)), any());
   }
 
@@ -3894,14 +3896,16 @@ class SearchRepositoryBehaviorTest {
             + "{\"_source\":{\"id\":\""
             + UUID.randomUUID()
             + "\",\"fullyQualifiedName\":\"\",\"entityType\":\"table\"}}]}}";
-    when(searchClient.search(any(SearchRequest.class), eq(null)))
+    when(searchClient.search(
+            any(SearchRequest.class), eq(AccessScope.system("internal-entity-lookup"))))
         .thenReturn(Response.ok(payload).build());
 
     List<EntityReference> references =
         repository.getEntitiesContainingFQNFromES("svc.db.schema", 10, "table_search_index");
 
     ArgumentCaptor<SearchRequest> requestCaptor = ArgumentCaptor.forClass(SearchRequest.class);
-    verify(searchClient).search(requestCaptor.capture(), eq(null));
+    verify(searchClient)
+        .search(requestCaptor.capture(), eq(AccessScope.system("internal-entity-lookup")));
     assertEquals("cluster_table_search_index", requestCaptor.getValue().getIndex());
     assertTrue(requestCaptor.getValue().getQueryFilter().contains("svc.db.schema"));
     assertEquals(2, references.size());
@@ -4207,16 +4211,25 @@ class SearchRepositoryBehaviorTest {
     Response response = Response.ok("payload").build();
     QueryCostSearchResult queryCostResult = mock(QueryCostSearchResult.class);
 
-    when(searchClient.previewSearch(request, subjectContext, null)).thenReturn(response);
-    when(searchClient.searchWithNLQ(request, subjectContext)).thenReturn(response);
-    when(searchClient.searchWithDirectQuery(request, subjectContext)).thenReturn(response);
+    when(searchClient.previewSearch(request, AccessScope.forUser(subjectContext), null))
+        .thenReturn(response);
+    when(searchClient.searchWithNLQ(request, AccessScope.forUser(subjectContext)))
+        .thenReturn(response);
+    when(searchClient.searchWithDirectQuery(request, AccessScope.forUser(subjectContext)))
+        .thenReturn(response);
     when(searchClient.getDocByID("idx", "00000000-0000-0000-0000-000000000123"))
         .thenReturn(response);
-    when(searchClient.searchBySourceUrl("https://src", null)).thenReturn(response);
-    when(searchClient.aggregate(aggregationRequest)).thenReturn(response);
-    when(searchClient.aggregate(aggregationRequest, subjectContext)).thenReturn(response);
-    when(searchClient.getEntityTypeCounts(request, "global")).thenReturn(response);
-    when(searchClient.getEntityTypeCounts(request, "global", subjectContext)).thenReturn(response);
+    when(searchClient.searchBySourceUrl("https://src", AccessScope.forUser(subjectContext)))
+        .thenReturn(response);
+    when(searchClient.aggregate(aggregationRequest, AccessScope.system("internal-aggregation")))
+        .thenReturn(response);
+    when(searchClient.aggregate(aggregationRequest, AccessScope.forUser(subjectContext)))
+        .thenReturn(response);
+    when(searchClient.getEntityTypeCounts(
+            request, "global", AccessScope.system("internal-entity-count")))
+        .thenReturn(response);
+    when(searchClient.getEntityTypeCounts(request, "global", AccessScope.forUser(subjectContext)))
+        .thenReturn(response);
     when(searchClient.getQueryCostRecords("service")).thenReturn(queryCostResult);
 
     assertSame(response, repository.previewSearch(request, subjectContext, null));
@@ -4225,7 +4238,7 @@ class SearchRepositoryBehaviorTest {
     assertSame(
         response,
         repository.getDocument("idx", UUID.fromString("00000000-0000-0000-0000-000000000123")));
-    assertSame(response, repository.searchBySourceUrl("https://src", null));
+    assertSame(response, repository.searchBySourceUrl("https://src", subjectContext));
     assertSame(response, repository.aggregate(aggregationRequest));
     // The subject-aware overload is what SearchResource.aggregate calls, so the aggregation
     // buckets are computed only over documents the caller is permitted to see.
@@ -4247,7 +4260,15 @@ class SearchRepositoryBehaviorTest {
     when(filter.getCondition(Entity.TABLE)).thenReturn("status = 'Active'");
     when(filter.getMemoryStatuses()).thenReturn(List.of(ContextMemoryStatus.DEPRECATED));
     when(searchClient.listWithOffset(
-            "status = 'Active'", 25, 10, "cluster_table_search_index", sortFilter, "orders", null))
+            "status = 'Active'",
+            25,
+            10,
+            "cluster_table_search_index",
+            sortFilter,
+            "orders",
+            null,
+            AccessScope.system("internal-entity-list"),
+            List.of(ContextMemoryStatus.DEPRECATED)))
         .thenReturn(listMapper);
     when(searchClient.listWithOffset(
             "status = 'Active'",
@@ -4257,7 +4278,7 @@ class SearchRepositoryBehaviorTest {
             sortFilter,
             "orders",
             "query",
-            subjectContext,
+            AccessScope.forUser(subjectContext),
             List.of(ContextMemoryStatus.DEPRECATED)))
         .thenReturn(listMapper);
     when(searchClient.listWithDeepPagination(
@@ -4267,7 +4288,8 @@ class SearchRepositoryBehaviorTest {
             new String[] {"name"},
             sortFilter,
             15,
-            new Object[] {"after"}))
+            new Object[] {"after"},
+            AccessScope.system("internal-entity-pagination")))
         .thenReturn(listMapper);
 
     assertSame(
@@ -4308,7 +4330,8 @@ class SearchRepositoryBehaviorTest {
     when(searchClient.searchLineageByEntityCount(entityCountRequest)).thenReturn(lineageResult);
     when(searchClient.searchEntityRelationship("svc.db.orders", 1, 2, "{}", false))
         .thenReturn(response);
-    when(searchClient.searchDataQualityLineage("svc.db.orders", 1, "{}", false, null))
+    when(searchClient.searchDataQualityLineage(
+            "svc.db.orders", 1, "{}", false, AccessScope.system("internal-quality-lineage")))
         .thenReturn(response);
     when(searchClient.searchSchemaEntityRelationship("svc.db.orders", 1, 2, "{}", false))
         .thenReturn(response);
@@ -4577,12 +4600,21 @@ class SearchRepositoryBehaviorTest {
                 .SearchSchemaEntityRelationshipResult();
 
     when(filter.getCondition(Entity.TABLE)).thenReturn("deleted = false");
-    when(searchClient.searchByField("name", "orders", "table", false, 0, 10, null))
+    when(searchClient.searchByField(
+            "name", "orders", "table", false, 0, 10, AccessScope.forUser(subjectContext)))
         .thenReturn(response);
-    when(searchClient.aggregate("query", Entity.TABLE, searchAggregation, "deleted = false"))
+    when(searchClient.aggregate(
+            "query",
+            Entity.TABLE,
+            searchAggregation,
+            "deleted = false",
+            AccessScope.system("internal-aggregation")))
         .thenReturn(aggregationResult);
-    when(searchClient.genericAggregation("query", "table", searchAggregation)).thenReturn(report);
-    when(searchClient.genericAggregation("query", "table", searchAggregation, subjectContext))
+    when(searchClient.genericAggregation(
+            "query", "table", searchAggregation, AccessScope.system("internal-aggregation")))
+        .thenReturn(report);
+    when(searchClient.genericAggregation(
+            "query", "table", searchAggregation, AccessScope.forUser(subjectContext)))
         .thenReturn(report);
     when(searchClient.listDataInsightChartResult(
             10L,
@@ -4598,7 +4630,9 @@ class SearchRepositoryBehaviorTest {
     when(searchClient.getSchemaEntityRelationship("svc.db.schema", "{}", "*", 1, 2, 3, 4, false))
         .thenReturn(schemaResult);
 
-    assertSame(response, repository.searchByField("name", "orders", "table", false, 0, 10, null));
+    assertSame(
+        response,
+        repository.searchByField("name", "orders", "table", false, 0, 10, subjectContext));
     assertSame(
         aggregationResult, repository.aggregate("query", Entity.TABLE, searchAggregation, filter));
     assertSame(report, repository.genericAggregation("query", "table", searchAggregation));

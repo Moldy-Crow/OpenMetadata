@@ -3,6 +3,7 @@ package org.openmetadata.service.search.opensearch;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -25,23 +26,33 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.openmetadata.common.utils.CommonUtil;
 import org.openmetadata.schema.api.search.SearchSettings;
+import org.openmetadata.schema.dataInsight.custom.DataInsightCustomChart;
+import org.openmetadata.schema.dataInsight.custom.LineChart;
+import org.openmetadata.schema.dataInsight.custom.LineChartMetric;
 import org.openmetadata.schema.entity.teams.User;
 import org.openmetadata.schema.search.AggregationRequest;
 import org.openmetadata.schema.settings.SettingsType;
 import org.openmetadata.schema.utils.JsonUtils;
+import org.openmetadata.sdk.exception.SearchException;
 import org.openmetadata.search.IndexMapping;
 import org.openmetadata.service.Entity;
 import org.openmetadata.service.jdbi3.EntityRepository;
 import org.openmetadata.service.resources.settings.SettingsCache;
+import org.openmetadata.service.search.SearchAggregation;
+import org.openmetadata.service.search.SearchAggregationNode;
 import org.openmetadata.service.search.SearchRepository;
+import org.openmetadata.service.search.SearchSortFilter;
 import org.openmetadata.service.search.nlq.NLQService;
+import org.openmetadata.service.security.listaccess.AccessScope;
 import org.openmetadata.service.security.policyevaluator.SubjectContext;
 import org.openmetadata.service.util.EntityUtil;
 import os.org.opensearch.client.json.JsonData;
+import os.org.opensearch.client.json.jackson.JacksonJsonpMapper;
 import os.org.opensearch.client.opensearch.OpenSearchClient;
 import os.org.opensearch.client.opensearch.core.SearchRequest;
 import os.org.opensearch.client.opensearch.core.SearchResponse;
 import os.org.opensearch.client.opensearch.core.search.TotalHitsRelation;
+import os.org.opensearch.client.transport.OpenSearchTransport;
 
 /**
  * A search of users by a caller who may not read emails carries no email in what it returns and
@@ -85,7 +96,10 @@ class OpenSearchPrivateFieldsTest {
     settings
         .when(() -> SettingsCache.getSetting(SettingsType.SEARCH_SETTINGS, SearchSettings.class))
         .thenReturn(searchSettings);
+    OpenSearchTransport transport = mock(OpenSearchTransport.class);
+    when(transport.jsonpMapper()).thenReturn(new JacksonJsonpMapper());
     client = mock(OpenSearchClient.class);
+    when(client._transport()).thenReturn(transport);
     when(client.search(any(SearchRequest.class), eq(JsonData.class)))
         .thenAnswer(
             invocation -> {
@@ -112,7 +126,7 @@ class OpenSearchPrivateFieldsTest {
   void aUserSearchLeavesEmailOutAndOffTheQueryFieldsForCallersWhoMayNotReadIt() throws Exception {
     OpenSearchSearchManager manager = new OpenSearchSearchManager(client, null, "", null);
 
-    manager.search(userSearch("jane@acme.com"), caller(false)).close();
+    manager.search(userSearch("jane@acme.com"), AccessScope.forUser(caller(false))).close();
     assertFalse(sent.isEmpty());
     for (SearchRequest request : sent) {
       assertEquals(List.of(EMAIL), request.source().filter().excludes());
@@ -120,25 +134,54 @@ class OpenSearchPrivateFieldsTest {
     }
 
     sent.clear();
-    manager.search(userSearch("jane@acme.com"), caller(true)).close();
+    manager.search(userSearch("jane@acme.com"), AccessScope.forUser(caller(true))).close();
     assertTrue(sent.getFirst().source().filter().excludes().isEmpty());
     assertTrue(queryFields(json(sent.getFirst())).anyMatch(field -> field.startsWith(EMAIL)));
+  }
+
+  @Test
+  void offsetUserSearchSelectsFieldsAccordingToTheReader() throws Exception {
+    OpenSearchSearchManager manager = new OpenSearchSearchManager(client, null, "", null);
+    for (boolean admin : List.of(false, true)) {
+      manager.listWithOffset(
+          null,
+          10,
+          0,
+          USER_INDEX,
+          new SearchSortFilter(null, null, null, null),
+          "reader",
+          null,
+          AccessScope.forUser(caller(admin)),
+          List.of());
+      var fields = queryFields(json(sent.getLast())).toList();
+      assertFalse(fields.isEmpty());
+      assertEquals(
+          admin, fields.stream().anyMatch(field -> field.startsWith(EMAIL)), fields.toString());
+    }
   }
 
   @Test
   void aFieldQueryOnUsersLeavesEmailOutForCallersWhoMayNotReadIt() throws Exception {
     OpenSearchSearchManager manager = new OpenSearchSearchManager(client, null, "", null);
 
-    manager.searchByField("name.keyword", "*", USER_INDEX, false, 0, 10, caller(false)).close();
+    manager
+        .searchByField(
+            "name.keyword", "*", USER_INDEX, false, 0, 10, AccessScope.forUser(caller(false)))
+        .close();
     assertEquals(List.of(EMAIL), sent.getLast().source().filter().excludes());
 
-    manager.searchByField("name.keyword", "*", USER_INDEX, false, 0, 10, caller(true)).close();
+    manager
+        .searchByField(
+            "name.keyword", "*", USER_INDEX, false, 0, 10, AccessScope.forUser(caller(true)))
+        .close();
     assertNull(sent.getLast().source());
   }
 
   @Test
   void aUserAggregationKeepsEmailOutOfTopHitsAndItsTextOffEmailFields() throws Exception {
-    new OpenSearchAggregationManager(client).aggregate(userAggregation(), caller(false)).close();
+    new OpenSearchAggregationManager(client)
+        .aggregate(userAggregation(), AccessScope.forUser(caller(false)))
+        .close();
     JsonNode json = json(sent.getLast());
 
     assertFalse(json.findValues("top_hits").isEmpty());
@@ -150,7 +193,9 @@ class OpenSearchPrivateFieldsTest {
     }
     assertFalse(queryFields(json).anyMatch(field -> field.startsWith(EMAIL)));
 
-    new OpenSearchAggregationManager(client).aggregate(userAggregation(), caller(true)).close();
+    new OpenSearchAggregationManager(client)
+        .aggregate(userAggregation(), AccessScope.forUser(caller(true)))
+        .close();
     assertTrue(json(sent.getLast()).at("/aggregations").toString().contains("\"includes\""));
     assertFalse(json(sent.getLast()).at("/aggregations").toString().contains("\"" + EMAIL + "\""));
   }
@@ -162,15 +207,41 @@ class OpenSearchPrivateFieldsTest {
         .thenReturn("{\"query\":{\"prefix\":{\"email.keyword\":\"j\"}}}");
     OpenSearchSearchManager manager = new OpenSearchSearchManager(client, null, "", nlqService);
 
-    manager.searchWithNLQ(userSearch("users whose email starts with j"), caller(false)).close();
+    manager
+        .searchWithNLQ(
+            userSearch("users whose email starts with j"), AccessScope.forUser(caller(false)))
+        .close();
     assertFalse(sent.isEmpty());
     for (SearchRequest request : sent) {
       assertFalse(withWrappersDecoded(json(request)).contains("email.keyword"));
     }
 
     sent.clear();
-    manager.searchWithNLQ(userSearch("users whose email starts with j"), caller(true)).close();
+    manager
+        .searchWithNLQ(
+            userSearch("users whose email starts with j"), AccessScope.forUser(caller(true)))
+        .close();
     assertTrue(withWrappersDecoded(json(sent.getFirst())).contains("email.keyword"));
+  }
+
+  @Test
+  void treeAggregationsExcludeEmailFromTopHitsForNonAdminCallers() throws Exception {
+    OpenSearchAggregationManager manager = new OpenSearchAggregationManager(client);
+    SearchAggregationNode root = SearchAggregation.terms("byName", "name.keyword");
+    root.addChild(SearchAggregation.topHits("sample", 1, "name.keyword", "asc"));
+    SearchAggregation aggregation = SearchAggregation.fromTree(root);
+
+    manager.aggregate("*", USER_INDEX, aggregation, null, AccessScope.forUser(caller(false)));
+    String nonAdminAgg = json(sent.getLast()).at("/aggregations").toString();
+    assertTrue(nonAdminAgg.contains("\"excludes\":[\"email\"]"), nonAdminAgg);
+
+    manager.genericAggregation("*", USER_INDEX, aggregation, AccessScope.forUser(caller(false)));
+    String nonAdminGeneric = json(sent.getLast()).at("/aggregations").toString();
+    assertTrue(nonAdminGeneric.contains("\"excludes\":[\"email\"]"), nonAdminGeneric);
+
+    manager.aggregate("*", USER_INDEX, aggregation, null, AccessScope.forUser(caller(true)));
+    String adminAgg = json(sent.getLast()).at("/aggregations").toString();
+    assertFalse(adminAgg.contains("\"email\""), adminAgg);
   }
 
   private static org.openmetadata.schema.search.SearchRequest userSearch(String query) {
@@ -193,6 +264,190 @@ class OpenSearchPrivateFieldsTest {
         .withQuery("jane@acme.com")
         .withSourceFields(List.of("*"))
         .withSize(10);
+  }
+
+  @Test
+  void unqualifiedAggregationQueriesAndFiltersUseConfiguredNonPrivateFields() throws Exception {
+    OpenSearchAggregationManager manager = new OpenSearchAggregationManager(client, null);
+    SearchAggregation termsAgg =
+        SearchAggregation.fromTree(SearchAggregation.terms("byName", "name.keyword"));
+
+    manager.aggregate(
+        "alice@example.com",
+        USER_INDEX,
+        termsAgg,
+        "bob@example.com",
+        AccessScope.forUser(caller(false)));
+    JsonNode aggRequest = json(sent.getLast());
+    assertTrue(
+        queryFields(aggRequest).findAny().isPresent(),
+        "Unqualified query/filter must expand to explicit non-private fields: " + aggRequest);
+    assertTrue(
+        queryFields(aggRequest).noneMatch(f -> f.startsWith(EMAIL)),
+        "Unqualified query/filter must not search email: " + aggRequest);
+
+    manager.genericAggregation(
+        "alice@example.com", USER_INDEX, termsAgg, AccessScope.forUser(caller(false)));
+    JsonNode genericRequest = json(sent.getLast());
+    assertTrue(
+        queryFields(genericRequest).findAny().isPresent(),
+        "Unqualified genericAggregation query must expand to explicit non-private fields: "
+            + genericRequest);
+    assertTrue(
+        queryFields(genericRequest).noneMatch(f -> f.startsWith(EMAIL)),
+        "Unqualified genericAggregation query must not search email: " + genericRequest);
+  }
+
+  @Test
+  void liveDataInsightChartRefusesPrivateAxisAndFormulaForNonAdminHumanButAllowsAdminAndBot()
+      throws Exception {
+    OpenSearchDataInsightAggregatorManager manager =
+        new OpenSearchDataInsightAggregatorManager(client, null);
+
+    DataInsightCustomChart privateAxisChart =
+        new DataInsightCustomChart()
+            .withName("user_emails")
+            .withChartDetails(
+                JsonUtils.convertValue(
+                    new LineChart()
+                        .withSearchIndex(USER_INDEX)
+                        .withxAxisField("email.keyword")
+                        .withMetrics(List.of(new LineChartMetric().withFormula("count(k='id')"))),
+                    java.util.LinkedHashMap.class));
+    DataInsightCustomChart unqualifiedFormulaChart =
+        new DataInsightCustomChart()
+            .withName("user_email_probe")
+            .withChartDetails(
+                JsonUtils.convertValue(
+                    new LineChart()
+                        .withSearchIndex(USER_INDEX)
+                        .withxAxisField("name.keyword")
+                        .withMetrics(
+                            List.of(
+                                new LineChartMetric()
+                                    .withFormula("count(k='id', q='alice@example.com')"))),
+                    java.util.LinkedHashMap.class));
+
+    DataInsightCustomChart mixedClauseFormulaChart =
+        new DataInsightCustomChart()
+            .withName("user_email_mixed_clause_probe")
+            .withChartDetails(
+                JsonUtils.convertValue(
+                    new LineChart()
+                        .withSearchIndex(USER_INDEX)
+                        .withxAxisField("name.keyword")
+                        .withMetrics(
+                            List.of(
+                                new LineChartMetric()
+                                    .withFormula(
+                                        "count(k='id', q='name:unlikely OR \"target@example.com\"')"))),
+                    java.util.LinkedHashMap.class));
+    DataInsightCustomChart quotedColonFormulaChart =
+        new DataInsightCustomChart()
+            .withName("user_email_quoted_colon_probe")
+            .withChartDetails(
+                JsonUtils.convertValue(
+                    new LineChart()
+                        .withSearchIndex(USER_INDEX)
+                        .withxAxisField("name.keyword")
+                        .withMetrics(
+                            List.of(
+                                new LineChartMetric()
+                                    .withFormula(
+                                        "count(k='id', q='\"mailto:target@example.com\"')"))),
+                    java.util.LinkedHashMap.class));
+    DataInsightCustomChart spacelessOrFormulaChart =
+        new DataInsightCustomChart()
+            .withName("user_email_spaceless_or_probe")
+            .withChartDetails(
+                JsonUtils.convertValue(
+                    new LineChart()
+                        .withSearchIndex(USER_INDEX)
+                        .withxAxisField("name.keyword")
+                        .withMetrics(
+                            List.of(
+                                new LineChartMetric()
+                                    .withFormula(
+                                        "count(k='id', q='name:unlikely||target@example.com')"))),
+                    java.util.LinkedHashMap.class));
+    DataInsightCustomChart qualifiedFormulaChart =
+        new DataInsightCustomChart()
+            .withName("user_qualified_count")
+            .withChartDetails(
+                JsonUtils.convertValue(
+                    new LineChart()
+                        .withSearchIndex(USER_INDEX)
+                        .withxAxisField("name.keyword")
+                        .withMetrics(
+                            List.of(
+                                new LineChartMetric()
+                                    .withFormula(
+                                        "count(k='id', q='deleted:false AND name:(alice OR \"bob:1\")')"))),
+                    java.util.LinkedHashMap.class));
+
+    assertThrows(
+        SearchException.class,
+        () ->
+            manager.buildDIChart(
+                privateAxisChart, 0L, 1000L, true, AccessScope.forUser(caller(false))));
+    assertThrows(
+        SearchException.class,
+        () ->
+            manager.buildDIChart(
+                unqualifiedFormulaChart, 0L, 1000L, true, AccessScope.forUser(caller(false))));
+    assertThrows(
+        SearchException.class,
+        () ->
+            manager.buildDIChart(
+                mixedClauseFormulaChart, 0L, 1000L, true, AccessScope.forUser(caller(false))));
+    assertThrows(
+        SearchException.class,
+        () ->
+            manager.buildDIChart(
+                quotedColonFormulaChart, 0L, 1000L, true, AccessScope.forUser(caller(false))));
+    assertThrows(
+        SearchException.class,
+        () ->
+            manager.buildDIChart(
+                spacelessOrFormulaChart, 0L, 1000L, true, AccessScope.forUser(caller(false))));
+    assertTrue(sent.isEmpty(), "Refused DI charts must not query OpenSearch");
+
+    manager.buildDIChart(
+        qualifiedFormulaChart, 0L, 1000L, true, AccessScope.forUser(caller(false)));
+    assertEquals(1, sent.size());
+
+    manager.buildDIChart(privateAxisChart, 0L, 1000L, true, AccessScope.forUser(caller(true)));
+    SubjectContext bot = mock(SubjectContext.class);
+    when(bot.isAdmin()).thenReturn(false);
+    when(bot.isBot()).thenReturn(true);
+    manager.buildDIChart(privateAxisChart, 0L, 1000L, true, AccessScope.forUser(bot));
+    assertEquals(3, sent.size());
+  }
+
+  @Test
+  void deepPaginationMergesMandatorySourceExcludesAfterFilterOverridesSource() throws Exception {
+    OpenSearchSearchManager manager = new OpenSearchSearchManager(client, null, "", null);
+    String overrideFilter = "{\"_source\":{\"include\":[\"*\"],\"exclude\":[\"description\"]}}";
+
+    manager.listWithDeepPagination(
+        USER_INDEX,
+        null,
+        overrideFilter,
+        new String[] {"name"},
+        new SearchSortFilter(null, null, null, null),
+        10,
+        null,
+        AccessScope.forUser(caller(false)));
+
+    SearchRequest request = sent.getLast();
+    assertEquals(List.of("*"), request.source().filter().includes());
+    assertTrue(
+        request.source().filter().excludes().contains("description"),
+        "Caller excludes must be preserved: " + request.source().filter().excludes());
+    assertTrue(
+        request.source().filter().excludes().contains(EMAIL),
+        "Mandatory email exclusion must survive filter _source override: "
+            + request.source().filter().excludes());
   }
 
   /** Every field a full-text clause of the request searches, boosts included. */
