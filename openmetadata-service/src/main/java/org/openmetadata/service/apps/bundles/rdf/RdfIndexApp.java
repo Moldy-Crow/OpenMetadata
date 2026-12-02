@@ -25,7 +25,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.openmetadata.schema.entity.app.App;
 import org.openmetadata.schema.entity.app.AppRunRecord;
-import org.openmetadata.schema.entity.app.SuccessContext;
 import org.openmetadata.schema.system.EntityStats;
 import org.openmetadata.schema.system.EventPublisherJob;
 import org.openmetadata.schema.system.IndexingError;
@@ -97,6 +96,7 @@ public class RdfIndexApp extends AbstractNativeApplication {
   private boolean rebuildsEntireProjection;
   private volatile boolean stopped = false;
   private boolean projectionUnchanged;
+  private boolean priorAuthProjectionCurrent;
   private volatile long lastWebSocketUpdate = 0;
 
   @Getter private EventPublisherJob jobData;
@@ -159,6 +159,7 @@ public class RdfIndexApp extends AbstractNativeApplication {
     this.jobExecutionContext = jobExecutionContext;
     stopped = false;
     projectionUnchanged = false;
+    priorAuthProjectionCurrent = false;
 
     if (jobData == null) {
       String appConfigJson =
@@ -224,6 +225,7 @@ public class RdfIndexApp extends AbstractNativeApplication {
     boolean writesServingGraph = false;
     try {
       initialProjectionFailureVersion = RdfProjectionHealth.failureVersion();
+      priorAuthProjectionCurrent = resolvePriorAuthProjectionCurrent(jobExecutionContext);
       jobData.setRdfBuildDataset(null);
       jobData.setRdfRebuildId(null);
       rebuildLeaseFailure = null;
@@ -1036,9 +1038,25 @@ public class RdfIndexApp extends AbstractNativeApplication {
       appRecord.setFailureContext(
           RdfProjectionStateResolver.failureContext(jobData.getFailure(), projectionUnchanged));
     }
+    boolean coversAllEntities =
+        !projectionUnchanged
+            && jobData.getFailure() == null
+            && jobData.getEntities() != null
+            && jobData.getEntities().containsAll(getAll());
+    boolean preservesAuthProjection =
+        coversAllEntities
+            || (!projectionUnchanged
+                && jobData.getFailure() == null
+                && !Boolean.TRUE.equals(jobData.getRecreateIndex())
+                && priorAuthProjectionCurrent);
     if (jobData.getStats() != null) {
       appRecord.setSuccessContext(
-          new SuccessContext().withAdditionalProperty("stats", jobData.getStats()));
+          RdfProjectionStateResolver.successContextForProjection(
+              jobData.getStats(), preservesAuthProjection));
+    } else if (preservesAuthProjection
+        && jobData.getStatus() == EventPublisherJob.Status.COMPLETED) {
+      appRecord.setSuccessContext(
+          RdfProjectionStateResolver.successContextForProjection(null, true));
     }
     if (projectionUnchanged && jobData.getFailure() == null) {
       appRecord.setSuccessContext(RdfProjectionStateResolver.successContextOfUnchangedProjection());
@@ -1079,6 +1097,18 @@ public class RdfIndexApp extends AbstractNativeApplication {
     } catch (IllegalArgumentException e) {
       throw AppException.byMessage(Response.Status.BAD_REQUEST, "Invalid App Configuration");
     }
+  }
+
+  private boolean resolvePriorAuthProjectionCurrent(JobExecutionContext jobExecutionContext) {
+    boolean current = false;
+    if (collectionDAO != null && collectionDAO.appExtensionTimeSeriesDao() != null) {
+      AppRunRecord currentRecord = getJobRecord(jobExecutionContext);
+      Long currentStartTime = currentRecord == null ? null : currentRecord.getStartTime();
+      current =
+          new RdfProjectionStateResolver(collectionDAO.appExtensionTimeSeriesDao())
+              .hasPriorCurrentAuthProjection(currentStartTime);
+    }
+    return current;
   }
 
   private Set<String> getAll() {
