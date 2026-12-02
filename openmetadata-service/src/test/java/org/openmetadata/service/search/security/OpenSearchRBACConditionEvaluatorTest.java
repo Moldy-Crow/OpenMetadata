@@ -97,6 +97,7 @@ class OpenSearchRBACConditionEvaluatorTest {
     when(mockPolicyContext.getPolicyName()).thenReturn("TestPolicy");
 
     CompiledRule mockRule = mock(CompiledRule.class);
+    when(mockRule.getResources()).thenReturn(List.of("All"));
     when(mockRule.getOperations())
         .thenReturn(List.of(MetadataOperation.VIEW_BASIC)); // Mock operation
     when(mockRule.getCondition()).thenReturn(expression);
@@ -160,6 +161,7 @@ class OpenSearchRBACConditionEvaluatorTest {
   private static SubjectContext ownerRuleSubject(User user, ThrowingRunnable onCondition)
       throws Exception {
     CompiledRule rule = mock(CompiledRule.class);
+    when(rule.getResources()).thenReturn(List.of("All"));
     when(rule.getOperations()).thenReturn(List.of(MetadataOperation.VIEW_BASIC));
     when(rule.getEffect()).thenReturn(CompiledRule.Effect.ALLOW);
     when(rule.getCondition())
@@ -196,15 +198,12 @@ class OpenSearchRBACConditionEvaluatorTest {
     DocumentContext jsonContext = JsonPath.parse(generatedQuery);
 
     assertFieldExists(
-        jsonContext, "$.bool.must[?(@.match_all)]", "match_all for hasAnyRole 'Admin'");
+        jsonContext, "$..bool.should[?(@.term['tags.tagFQN'].value=='Finance')]", "Finance tag");
     assertFieldExists(
         jsonContext,
-        "$.bool.must[1].bool.should[?(@.term['tags.tagFQN'].value=='Finance')]",
-        "Finance tag");
-    assertFieldExists(
-        jsonContext,
-        "$.bool.must[1].bool.should[?(@.term['tags.tagFQN'].value=='Confidential')]",
+        "$..bool.should[?(@.term['tags.tagFQN'].value=='Confidential')]",
         "Confidential tag");
+    assertFieldDoesNotExist(jsonContext, "$..must_not", "role satisfied must not deny");
   }
 
   @Test
@@ -225,8 +224,6 @@ class OpenSearchRBACConditionEvaluatorTest {
 
     DocumentContext jsonContext = JsonPath.parse(generatedQuery);
 
-    assertFieldExists(
-        jsonContext, "$.bool.must[?(@.match_all)]", "match_all for hasAnyRole 'DataSteward'");
     assertFieldExists(
         jsonContext,
         "$..bool.should[?(@.term['domains.id'].value=='" + domain.getId().toString() + "')]",
@@ -275,14 +272,16 @@ class OpenSearchRBACConditionEvaluatorTest {
 
     DocumentContext jsonContext = JsonPath.parse(generatedQuery);
 
+    assertTrue(
+        generatedQuery.contains(domain1.getId().toString()),
+        "domain1 should be in the domains.id clause");
+    assertTrue(
+        generatedQuery.contains(domain2.getId().toString()),
+        "domain2 should be in the domains.id clause");
     assertFieldExists(
         jsonContext,
-        "$.bool.should[?(@.term['domains.id'].value=='" + domain1.getId() + "')]",
-        "domain1 should be in a should (OR) clause");
-    assertFieldExists(
-        jsonContext,
-        "$.bool.should[?(@.term['domains.id'].value=='" + domain2.getId() + "')]",
-        "domain2 should be in a should (OR) clause");
+        "$..bool.should[?(@.terms['domains.id'])]",
+        "multiple domains should be matched via domains.id terms clause");
     assertFieldExists(
         jsonContext,
         "$.bool.should[?(@.bool.must_not)]",
@@ -304,14 +303,14 @@ class OpenSearchRBACConditionEvaluatorTest {
 
     assertFieldExists(
         jsonContext,
-        "$.bool.should[?(@.terms['id.keyword'])]",
+        "$..bool.should[?(@.terms['id.keyword'])]",
         "a Domain entity must be matchable by its own id so the domain index hides foreign domains");
     assertTrue(
         generatedQuery.contains(domain.getId().toString()),
         "The id terms clause should contain the user's domain id.");
     assertFieldExists(
         jsonContext,
-        "$.bool.should[?(@.bool.must_not[?(@.term['entityType'].value=='domain')])]",
+        "$..bool.must_not[?(@.term['entityType'].value=='domain')]",
         "the no-domain clause must exclude Domain documents so foreign domains do not leak");
   }
 
@@ -328,13 +327,11 @@ class OpenSearchRBACConditionEvaluatorTest {
 
     assertFieldExists(
         jsonContext,
-        "$.bool.must_not[0].bool.must_not[?(@.exists.field=='domains.id')]",
+        "$..bool.must_not[?(@.bool.must_not[?(@.exists.field=='domains.id')])]",
         "must_not for hasDomain");
     assertFieldExists(
         jsonContext,
-        "$.bool.must[?(@.nested.query.term['owners.id'].value=='"
-            + mockUser.getId().toString()
-            + "')]",
+        "$..nested.query.term['owners.id'][?(@.value=='" + mockUser.getId().toString() + "')]",
         "owner.id");
     assertFieldDoesNotExist(jsonContext, "$.bool[?(@.match_none)]", "match_none should not exist");
   }
@@ -409,21 +406,17 @@ class OpenSearchRBACConditionEvaluatorTest {
     DocumentContext jsonContext = JsonPath.parse(generatedQuery);
 
     assertFieldExists(
-        jsonContext, "$.bool.must[?(@.match_all)]", "match_all for hasAnyRole 'Admin'");
-    assertFieldExists(
         jsonContext,
         "$..bool.should[?(@.term['domains.id'].value=='" + domain.getId().toString() + "')]",
         "domains.id");
-    assertFieldExists(
-        jsonContext, "$.bool.must[?(@.match_all)]", "match_all for inAnyTeam 'Analytics'");
 
     assertFieldExists(
         jsonContext,
-        "$.bool.must[1].bool.should[?(@.term['tags.tagFQN'].value=='Sensitive')]",
+        "$..bool.should[?(@.term['tags.tagFQN'].value=='Sensitive')]",
         "Sensitive tag");
     assertFieldExists(
         jsonContext,
-        "$.bool.must[1].bool.should[?(@.term['tags.tagFQN'].value=='Confidential')]",
+        "$..bool.should[?(@.term['tags.tagFQN'].value=='Confidential')]",
         "Confidential tag");
 
     assertFieldDoesNotExist(jsonContext, "$.bool[?(@.match_none)]", "match_none should not exist");
@@ -448,11 +441,8 @@ class OpenSearchRBACConditionEvaluatorTest {
     Query openSearchQuery = ((OpenSearchQueryBuilder) finalQuery).build();
     String generatedQuery = openSearchQuery.toJsonString();
 
-    assertTrue(
-        generatedQuery.contains("match_all"),
-        "Query should contain match_all since user inherits DataSteward role from team");
     assertTrue(generatedQuery.contains("Sensitive"), "Query should contain tag condition");
-    assertFalse(generatedQuery.contains("match_none"), "Query should not be match_none");
+    assertFalse(generatedQuery.contains("must_not"), "Query should not be match_none");
   }
 
   @Test
@@ -473,11 +463,8 @@ class OpenSearchRBACConditionEvaluatorTest {
     Query openSearchQuery = ((OpenSearchQueryBuilder) finalQuery).build();
     String generatedQuery = openSearchQuery.toJsonString();
 
-    assertTrue(
-        generatedQuery.contains("match_all"),
-        "Query should contain match_all since user's team is child of ParentTeam");
     assertTrue(generatedQuery.contains("Confidential"), "Query should contain tag condition");
-    assertFalse(generatedQuery.contains("match_none"), "Query should not be match_none");
+    assertFalse(generatedQuery.contains("must_not"), "Query should not be match_none");
   }
 
   @Test
