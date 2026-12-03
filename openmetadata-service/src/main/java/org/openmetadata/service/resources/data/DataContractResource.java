@@ -51,6 +51,7 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.SecurityContext;
 import jakarta.ws.rs.core.UriInfo;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -77,6 +78,7 @@ import org.openmetadata.service.Entity;
 import org.openmetadata.service.OpenMetadataApplicationConfig;
 import org.openmetadata.service.TypeRegistry;
 import org.openmetadata.service.clients.pipeline.PipelineServiceClientFactory;
+import org.openmetadata.service.datacontract.odcs.ODCSExportContext;
 import org.openmetadata.service.datacontract.odcs.ODCSExportService;
 import org.openmetadata.service.datacontract.odcs.ODCSImportAnalyzer;
 import org.openmetadata.service.datacontract.odcs.ODCSImportIssues;
@@ -1156,7 +1158,7 @@ public class DataContractResource extends EntityResource<DataContract, DataContr
             : EXPORT_FIELDS + "," + fieldsParam;
     DataContract dataContract =
         getInternal(uriInfo, securityContext, id, fields, Include.NON_DELETED);
-    return toODCS(dataContract, odcsVersion);
+    return toODCS(securityContext, dataContract, odcsVersion);
   }
 
   @GET
@@ -1197,7 +1199,7 @@ public class DataContractResource extends EntityResource<DataContract, DataContr
             : EXPORT_FIELDS + "," + fieldsParam;
     DataContract dataContract =
         getInternal(uriInfo, securityContext, id, fields, Include.NON_DELETED);
-    JsonNode odcs = toODCS(dataContract, odcsVersion);
+    JsonNode odcs = toODCS(securityContext, dataContract, odcsVersion);
     try {
       String yamlContent = YAML_MAPPER.writeValueAsString(odcs);
       return Response.ok(yamlContent, "application/yaml").build();
@@ -1251,7 +1253,7 @@ public class DataContractResource extends EntityResource<DataContract, DataContr
             : EXPORT_FIELDS + "," + fieldsParam;
     DataContract dataContract =
         getByNameInternal(uriInfo, securityContext, fqn, fields, Include.NON_DELETED);
-    return toODCS(dataContract, odcsVersion);
+    return toODCS(securityContext, dataContract, odcsVersion);
   }
 
   @GET
@@ -1294,7 +1296,7 @@ public class DataContractResource extends EntityResource<DataContract, DataContr
             : EXPORT_FIELDS + "," + fieldsParam;
     DataContract dataContract =
         getByNameInternal(uriInfo, securityContext, fqn, fields, Include.NON_DELETED);
-    JsonNode odcs = toODCS(dataContract, odcsVersion);
+    JsonNode odcs = toODCS(securityContext, dataContract, odcsVersion);
     try {
       String yamlContent = YAML_MAPPER.writeValueAsString(odcs);
       return Response.ok(yamlContent, "application/yaml").build();
@@ -1875,8 +1877,29 @@ public class DataContractResource extends EntityResource<DataContract, DataContr
     contract.setUpdatedAt(System.currentTimeMillis());
   }
 
-  private JsonNode toODCS(DataContract contract, String version) {
-    return exportService.export(contract, version).requireValid();
+  private JsonNode toODCS(SecurityContext securityContext, DataContract contract, String version) {
+    authorizeContractTargetView(securityContext, contract.getEntity());
+    EntityInterface<?> entity = loadExportEntity(contract.getEntity());
+    DataContract effective =
+        entity == null ? contract : repository.getEffectiveDataContract(entity, contract);
+    ODCSExportContext context = ODCSExportContext.fromEntity(entity, effective.getEntity());
+    return exportService.export(effective, version, context).requireValid();
+  }
+
+  private EntityInterface<?> loadExportEntity(EntityReference entityRef) {
+    EntityInterface<?> entity = null;
+    if (entityRef != null && entityRef.getId() != null && !nullOrEmpty(entityRef.getType())) {
+      Set<String> allowed = Entity.getEntityRepository(entityRef.getType()).getAllowedFields();
+      List<String> fields = new ArrayList<>();
+      if (allowed.contains(Entity.FIELD_DATA_PRODUCTS)) {
+        fields.add(Entity.FIELD_DATA_PRODUCTS);
+      }
+      if (allowed.contains(Entity.FIELD_DOMAINS)) {
+        fields.add(Entity.FIELD_DOMAINS);
+      }
+      entity = Entity.getEntityOrNull(entityRef, String.join(",", fields), Include.NON_DELETED);
+    }
+    return entity;
   }
 
   private DataContract loadExistingContract(EntityReference entityRef) {
