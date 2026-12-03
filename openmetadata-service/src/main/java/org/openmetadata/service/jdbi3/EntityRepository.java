@@ -4714,7 +4714,7 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
       updated.setId(original.getId());
       carryCreationAudit(original, updated);
       updated.setVersion(nextVersion(original.getVersion()));
-      updated.setChangeDescription(importChangeDescription(original));
+      updated.setChangeDescription(importChangeDescription(original, updated));
       updated.setIncrementalChangeDescription(null);
       updated.setUpdatedBy(updatedBy);
       updated.setUpdatedAt(System.currentTimeMillis());
@@ -4801,16 +4801,15 @@ public abstract class EntityRepository<T extends EntityInterface<?>> {
 
   /**
    * The change description of an imported entity. It follows the stored version, so an edit in the
-   * same session consolidates against that version, and it keeps the per-field change summary.
+   * same session consolidates against that version, keeps the per-field change summary, and names
+   * the fields the row changed, as an entity update does.
    */
-  private ChangeDescription importChangeDescription(T original) {
+  private ChangeDescription importChangeDescription(T original, T updated) {
     ChangeSummaryMap changeSummary =
         Optional.ofNullable(original.getChangeDescription())
             .map(ChangeDescription::getChangeSummary)
             .orElse(null);
-    return new ChangeDescription()
-        .withPreviousVersion(original.getVersion())
-        .withChangeSummary(changeSummary);
+    return ApprovalGate.importChangeDescription(original, updated).withChangeSummary(changeSummary);
   }
 
   /**

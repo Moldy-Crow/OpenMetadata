@@ -28,6 +28,7 @@ import org.openmetadata.service.governance.approval.ChangeRequestRun;
 import org.openmetadata.service.governance.approval.GovernanceApprovalRegistry;
 import org.openmetadata.service.governance.workflows.TriggeringChange;
 import org.openmetadata.service.governance.workflows.WorkflowHandler;
+import org.openmetadata.service.governance.workflows.WorkflowInstanceListener;
 import org.openmetadata.service.governance.workflows.WorkflowVariableHandler;
 import org.openmetadata.service.governance.workflows.elements.TriggerFactory;
 import org.openmetadata.service.governance.workflows.elements.triggers.WorkflowTriggerFilters;
@@ -109,6 +110,15 @@ public class FilterEntityImpl implements JavaDelegate {
     // entity filter but creates no task would still kill a valid pending approval. The supersede
     // now happens at task-creation time in CreateTask, where the run has genuinely produced a new
     // approval task. See CreateTask#supersedePriorApprovalTask.
+    // A suspended workflow starts no new run; the runs it already started keep going
+    // (ADR:2026-12-03-a-suspended-workflow-finishes-the-runs-it-already-started).
+    // A run its start listener marked as a suspended start stays stopped even if the workflow was
+    // resumed before this asynchronous step.
+    passesFilter =
+        passesFilter
+            && !Boolean.TRUE.equals(
+                execution.getVariable(WorkflowInstanceListener.SUSPENDED_START_VARIABLE))
+            && !WorkflowHandler.stopsNewRuns(mainWorkflowName(execution));
     String workflowKey =
         WorkflowHandler.getProcessDefinitionKeyFromId(execution.getProcessDefinitionId());
     log.debug("Trigger {} - Entity {} passes filter: {}", workflowKey, entityLinkStr, passesFilter);
