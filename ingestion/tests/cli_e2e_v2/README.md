@@ -1,7 +1,7 @@
 # CLI E2E v2
 
 Real source → `metadata` subprocess → real OpenMetadata sink/server → persisted SDK observations.
-MySQL is the reference connector. Postgres has a native v2 suite, BigQuery is the first cloud-warehouse migration (see [BigQuery](#bigquery)), Oracle is the first source whose schemas are database users (see [Oracle](#oracle)), Snowflake reads its lagging ACCOUNT_USAGE views through an owned real-time shim (see [Snowflake](#snowflake)), MSSQL owns one database and a least-privilege login inside a disposable SQL Server (see [MSSQL](#mssql)), and Redshift owns one schema per test in a shared cluster (see [Redshift](#redshift)). Dashboard authoring is design-validated only; this suite does not ship live Metabase coverage.
+MySQL is the reference connector. Postgres has a native v2 suite, BigQuery is the first cloud-warehouse migration (see [BigQuery](#bigquery)), Oracle is the first source whose schemas are database users (see [Oracle](#oracle)), Snowflake reads its lagging ACCOUNT_USAGE views through an owned real-time shim (see [Snowflake](#snowflake)), MSSQL owns one database and a least-privilege login inside a disposable SQL Server (see [MSSQL](#mssql)), Redshift owns one schema per test in a shared cluster (see [Redshift](#redshift)), and Metabase is the first dashboard connector: it owns a whole Metabase per worker and introduced the shared `features/dashboard/` module (see [Metabase](#metabase)).
 
 | Connector | Source ownership | v1 path it replaces |
 |---|---|---|
@@ -13,6 +13,8 @@ MySQL is the reference connector. Postgres has a native v2 suite, BigQuery is th
 | `mssql` | disposable testcontainers SQL Server + restricted login, one owned database, fresh schema per test | `cli_e2e/test_cli_mssql.py` |
 | `redshift` | fresh schema per test in one database of a shared real cluster | `cli_e2e/test_cli_redshift.py` |
 | `exasol` | disposable privileged Exasol container + restricted user, fresh schema per test | `cli_e2e/test_cli_exasol.py` |
+| `metabase` | disposable Metabase + Postgres per worker, read-only Metabase user, fresh collection/questions/dashboards and Postgres schema per test | `cli_e2e/test_cli_metabase.py` |
+| `powerbi` | one workspace per test in the shared tenant, filled by importing the reviewed fixture reports; one check-only tile dashboard | `cli_e2e/test_cli_powerbi.py` |
 
 ## Run
 
@@ -63,6 +65,7 @@ version. PR and merge-queue unit runs exclude it. The live connector workflow ru
 cli_e2e_v2/
   runtime/             subprocess, typed status, polling
   features/database/   generated pipeline options, catalog/profile/sample/lineage checks
+  features/dashboard/  dashboard invocations, complete dashboard/chart/data-model catalog, exact lineage
   contracts/           coverage inventory, collection validation, required-result enforcement
   mysql/               owned source, context, expectations, checks, named feature tests
   postgres/            owned Postgres source, v1 migration inventory, named feature tests
@@ -72,6 +75,8 @@ cli_e2e_v2/
   mssql/               owned SQL Server database and one schema per test, same layout as postgres/
   redshift/            owned schemas in one database of a shared Redshift cluster, same layout as mssql/
   exasol/              owned Exasol container and one schema per test, same layout as mssql/; adds query-log usage
+  metabase/            owned Metabase + Postgres per worker, owned content per test, dashboard layout
+  powerbi/             owned workspace per test copied from a reviewed fixture, metabase/ layout
   meta/                offline runtime and framework behavior tests
   server.py            explicit OM configuration and authentication
   conftest.py          shared fixtures and thin pytest hooks
@@ -89,7 +94,7 @@ Only checker `AssertionError` mismatches retry. SDK, transport, parsing, and che
 
 `CliRunner(work_dir: Path, *, command=("metadata",))` writes an isolated temporary `config.yaml` and requires the CLI to produce `status.json` for each invocation. It returns `RunResult(exit_code, status)` only after validating the expected exit code, typed status success, and exact total record-error count independently. Normal runs require zero errors, even when the workflow's success threshold accepts partial failures. Negative cases must explicitly set `expected_errors` as well as the expected exit and success. Missing or malformed status is a failure, even with exit code zero. CLI timeouts fail the test; on POSIX, process-group cleanup also terminates child processes after completion or cancellation.
 
-Read [CONNECTORS.md](CONNECTORS.md) for source ownership, complete SQL case wiring, custom scenarios, and an illustrative dashboard extension. New connectors do not need a runtime subclass, mutable fluent assertion object, or enforcer hierarchy.
+Read [CONNECTORS.md](CONNECTORS.md) for source ownership, complete SQL case wiring, custom scenarios, and dashboard connectors. New connectors do not need a runtime subclass, mutable fluent assertion object, or enforcer hierarchy.
 
 The MySQL and Postgres scenarios are grouped into `test_metadata.py`, `test_profiles.py`, and `test_samples.py`. Each `test_fixture_safety.py` checks isolation, read-only ingestion privileges, and failure-path cleanup against the real source without an OpenMetadata server. These safeguards are distinct from feature assertions: successful ingestion cannot prove that teardown removed a container. Run them independently with:
 
@@ -570,3 +575,147 @@ The `exasol` matrix job runs in the generic `Run CLI E2E v2 tests` step and keep
 `Reclaim unused disk for Exasol` step, which applies to both suites. Remove the v1 Exasol test and its
 `ci-nightly.yml` default connector entry only after this suite has passed for the agreed stability
 window.
+
+## Metabase
+
+`metabase/` boots a disposable Metabase (`metabase/metabase`, the v0.64 LTS line, digest-pinned,
+multi-arch so it runs natively on arm64) and a disposable Postgres per xdist worker. The connector
+lists every collection and question in the instance, so an exact inventory needs an instance that
+holds nothing but the test's objects: each test creates one collection with four questions and two
+dashboards on its own Postgres schema, checks before ingesting that the instance holds exactly
+those, and hard-deletes them afterwards (the collection is archived; Metabase cannot delete one).
+Leftovers from a failed cleanup fail the next setup instead of skewing its inventory. No secrets or
+hosted Metabase, so the `TEST_METABASE_*` and Redshift secrets v1 needed are gone.
+
+```bash
+python -m pytest ingestion/tests/cli_e2e_v2/metabase --e2e-contract-check -n 2 -v
+```
+
+Metabase reaches Postgres container to container through the bridge network; the CLI uses the
+published ports. Setup creates the admin, sets the root collection (and so every collection under
+it) to read-only for "All Users", and ingests as a separate non-admin user, which
+`test_fixture_safety.py` proves can read but not change any question or dashboard. That user cannot
+read other users or database connection details, so `includeOwners` stays off and lineage matches
+tables without a database name, which the `dbServicePrefixes` scope makes unambiguous.
+
+Each Metabase holds about 1.3 GiB at `-Xmx768m`. CI runs four workers on a 16 GB runner beside the
+OpenMetadata stack; a laptop Docker VM of 8 GB that also runs a server fits two.
+
+**Lineage.** Dashboard lineage resolves tables through the search index, scoped by
+`lineageInformation.dbServicePrefixes`. Each lineage test ingests the owned schema into a database
+service it owns (`owned_service` in the root conftest), waits until search returns exactly those
+tables, and names that service in the prefix. The checks compare the exact direct neighbours of
+every dashboard and chart, tables and charts alike; `lineage.prefix-scope` ingests the same tables
+into a second service and requires that only the prefixed one is linked.
+
+v1 → v2 mapping (v1 asserted status-count floors only):
+
+| v1 behaviour | v2 contract |
+|---|---|
+| ingestion without tags and data models, ≥ 6 dashboards and charts | `dashboard.metadata` (complete dashboard and chart inventory, names, display names, descriptions, projects, URLs, chart types, exact membership including the `default` dashboard of unfiled questions) |
+| vanilla ingestion, ≥ 8 lineage records, 0 tags, 0 data models, nothing re-patched | `ingest.repeat` (complete catalog with no data models, stable UUIDs, changed descriptions updated), `lineage.dashboard`, `lineage.chart` |
+| dashboard/chart include and exclude filters (`filter_mix`, filtered-count floors) | `filter.dashboard.include-one`, `filter.dashboard.exclude-one`, `filter.chart.include`, `filter.chart.exclude`, `filter.mix` |
+| Redshift ingested first so lineage resolves | `lineage.prefix-scope` (owned Postgres service, decoy service ignored) |
+
+Added beyond v1: `deletion.dashboards` and `deletion.charts` (a question whose only dashboard is
+deleted moves to `default`). v1 had no tag or data-model assertions to migrate: Metabase has
+neither.
+
+**`default` dashboard.** The connector files questions that sit on no dashboard under a synthetic
+`default` dashboard. It is created only when at least one such question passes the chart filter, so
+a filter that drops them all leaves no empty `default` dashboard behind; the dashboard filter
+matches it by its name, `default`.
+
+Fixed while migrating, each found by a strict assertion here:
+
+- A question on a dashboard the dashboard filter excluded was treated as unfiled and surfaced under
+  `default`, and `default` was only built when the last dashboard Metabase listed passed the filter.
+  The connector now reads every listed dashboard's questions before filtering.
+- Writing a chart without naming its dashboards (every connector does) removed it from every
+  dashboard, through both `PUT /v1/charts` and `/v1/charts/bulk`, and the dashboard was only relinked
+  when its own source hash changed. A shared question vanished from one of its dashboards on
+  re-ingestion. The server now keeps a chart's dashboard links unless the request names them.
+
+**`features/dashboard/` for the next connectors.** Tableau, PowerBI, Redash and QuickSight reuse
+it as is: `dashboard_invocation` builds the workflow, `ExpectedDashboardCatalog` /
+`dashboard_catalog_matches` check the complete per-service inventory and exact chart and data-model
+links, `entity_query` / `is_deleted` read single entities, and `lineage_query` /
+`lineage_neighbors_are` compare exact lineage of any entity type. None of it talks to a source: the
+checked service is always owned by the test, so a pre-provisioned SaaS tenant that is only read can
+plug in a fixture that supplies anchored filters and declared expectations instead of creating
+content. The database side is unaffected; no database helper changed.
+
+**Wired into CI.** `metabase` is in `py-cli-e2e-tests-v2.yml`'s dispatch default and runs in the
+generic `Run CLI E2E v2 tests` step with no secrets. Remove the v1 Metabase test, its configs and its
+`ci-nightly.yml` entry only after this suite has passed for the agreed stability window.
+
+## PowerBI
+
+`powerbi/` owns one PowerBI workspace per test in the shared tenant. At session start it checks the
+reviewed fixture in `Test_Workspace_2` by ID (`baseline.py`: three reports, their pages and datasets,
+and one tile dashboard) and exports the three lineage reports as `.pbix` into memory. Each test then
+creates `cli-e2e-v2-<uuid>`, imports the three reports (each brings its own dataset), adds one empty
+dashboard, checks that the workspace holds exactly that, and deletes the whole workspace afterwards,
+on success and on failure. Nothing in the tenant that the suite did not create is changed, and no
+`.pbix` is committed.
+
+```bash
+export E2E_POWERBI_CLIENT_ID=... E2E_POWERBI_CLIENT_SECRET=... E2E_POWERBI_TENANT_ID=...
+export E2E_REDSHIFT_HOST_PORT=... E2E_REDSHIFT_USERNAME=... E2E_REDSHIFT_PASSWORD=... E2E_REDSHIFT_DB=dev
+python -m pytest ingestion/tests/cli_e2e_v2/powerbi --e2e-contract-check -n 2 -v
+```
+
+The service principal must be allowed to create workspaces and use the read-only admin APIs. Every
+workflow carries an anchored `projectFilterPattern` for one workspace, which the connector sends as
+an exact OData match, so the rest of the tenant never reaches an inventory.
+
+**Admin API budget.** The admin listing is capped at 50 calls per hour per tenant and shared with v1
+and with people. One `useAdminApis: true` run spends one `GetGroupsAsAdmin` and one
+`GetDashboardsAsAdmin` (test connection) call. Only `datamodel.metadata`, `lineage.datamodel` and
+`lineage.prefix-scope` read the scanner, one run each, because dataset tables, columns and M
+expressions come from nowhere else; `meta/test_powerbi_cases.py` fails if another test asks for an
+admin run. Each of those first scans its own workspace (`PostWorkspaceInfo`, 500 per hour) until the
+declared schema is visible, which also guards against scanner lag. The suite runs on two workers.
+
+**Tiles are check-only.** The service principal cannot create tiles (Clone Tile answers 401), so an
+owned dashboard is always empty. `dashboard.tiles` and `lineage.report-dashboard` ingest the
+fixture's `Lineage Test 1 Dashboard` and its `lineagetest` report from `Test_Workspace_2` through
+anchored project and dashboard filters, without admin APIs. A changed fixture fails session setup as
+drift; update `baseline.py` in a reviewed PR.
+
+**Lineage.** The datasets read `dev.dbt_jaffle.customers`, `orders` and `customers_model` in Redshift.
+Each lineage test ingests exactly those tables read-only into a database service it owns, waits until
+search returns them and names that service in `dbServicePrefixes`. The checks compare the exact
+neighbours of every data model and report, and the column lineage of every table edge.
+
+v1 → v2 mapping:
+
+| v1 behaviour | v2 contract |
+|---|---|
+| ingestion without data models, ≥ 79 dashboards and charts tenant-wide | `dashboard.metadata` (complete inventory of the owned workspace: reports and dashboard with their kind, pages as charts, names, URLs, projects) |
+| vanilla ingestion, ≥ 20 data models, nothing re-patched | `datamodel.metadata` (type, URL and every table and column with its type), `ingest.repeat` (stable UUIDs and versions) |
+| dashboard and chart include/exclude filters | `filter.dashboard.include-one`, `filter.dashboard.exclude-one`, `filter.chart.include`, `filter.chart.exclude`, `filter.datamodel.include-one` |
+| `test_lineage` (skipped) | `lineage.datamodel`, `lineage.prefix-scope`, `lineage.report-dashboard` |
+| personal-workspace dashboards and tiles | `dashboard.tiles` on the reviewed fixture instead |
+
+Added beyond v1: `deletion.dashboards` (a deleted report and dashboard, and the report's pages),
+`deletion.datamodels` (PowerBI deletes a dataset's reports with it) and `ingest.update` (a report whose
+content is replaced keeps its UUID, a renamed page keeps its chart, a removed page is soft-deleted).
+`error.containment` is declared `unsupported` in the inventory: no item can be made to fail on its own.
+
+An imported dataset has no description (it lives in the service, not in the `.pbix`), and the server
+lower-cases a top-level column's `dataTypeDisplay`; the expectations encode both.
+
+Fixed while migrating, each found by a strict assertion here:
+
+- Column lineage into a data model matched columns by name across all of its tables, so
+  `orders.customer_id` linked to the model's `customers.customer_id`. Each warehouse column now
+  links only within the table it loads.
+- Only the last report or dashboard of each workspace got its Dashboard -> Chart lineage edges: the
+  connector yields a whole workspace in one `yield_dashboard` call, and the shared stage reads the
+  one dashboard the context names. PowerBI now draws the edges for every dashboard it yielded.
+
+**Wired into CI.** `powerbi` is in `py-cli-e2e-tests-v2.yml`'s dispatch default and runs in its own
+`Run PowerBI CLI E2E v2 tests` step, which alone receives the `E2E_POWERBI_*` secrets and the Redshift
+secrets (with `E2E_REDSHIFT_DB: dev`). Remove the v1 PowerBI test, its configs and its `ci-nightly.yml`
+entry only after this suite has passed for the agreed stability window.
