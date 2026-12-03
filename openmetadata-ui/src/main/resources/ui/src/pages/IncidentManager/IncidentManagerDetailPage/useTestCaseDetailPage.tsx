@@ -442,15 +442,6 @@ export const useTestCaseDetailPage = ({
     },
     [testCaseFQN, urlTab, location.state]
   );
-  const fetchCurrentVersion = async (id: string) => {
-    try {
-      const response = await getTestCaseVersionDetails(id, version);
-      setTestCase(response);
-    } catch (error) {
-      showErrorToast(error as AxiosError);
-    }
-  };
-
   const displayName = useMemo(() => {
     return isVersionPage
       ? getEntityVersionByField(
@@ -473,10 +464,28 @@ export const useTestCaseDetailPage = ({
   }, [testCaseFQN, hasViewPermission]);
 
   useEffect(() => {
+    // The store outlives this page, so a response that lands after the user
+    // left this version would put a snapshot nobody is viewing on screen.
+    let isActive = true;
+
     if (testCase?.id && isVersionPage) {
-      fetchCurrentVersion(testCase.id);
+      getTestCaseVersionDetails(testCase.id, version)
+        .then((response) => {
+          if (isActive) {
+            setTestCase(response);
+          }
+        })
+        .catch((error) => {
+          if (isActive) {
+            showErrorToast(error as AxiosError);
+          }
+        });
     }
-  }, [version, testCase?.id, isVersionPage]);
+
+    return () => {
+      isActive = false;
+    };
+  }, [version, testCase?.id, isVersionPage, setTestCase]);
 
   const extraDropdownContent = useMemo(() => {
     const isColumn = testCase?.entityLink.includes('::columns::');
