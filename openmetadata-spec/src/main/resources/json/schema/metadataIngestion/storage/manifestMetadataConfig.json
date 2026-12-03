@@ -59,6 +59,12 @@
           "type": "boolean",
           "default": false
         },
+        "yearFolderPartitions": {
+          "title": "Year Folder Partitions",
+          "description": "When true and dataPath is a glob, a 19xx/20xx folder starts the partition path, so files under year folders (e.g. sales/2026/01/f.json) group into one container named after the folder above them (sales). Ignored for literal paths.",
+          "type": "boolean",
+          "default": false
+        },
         "excludePaths": {
           "title": "Exclude Path Segments",
           "description": "Path segments to skip during glob discovery. Any file whose path contains one of these segments is ignored. Common defaults applied when unset: _delta_log, _temporary, _spark_metadata, .tmp, _SUCCESS.",

@@ -79,6 +79,12 @@ export interface MetadataEntry {
      * configurations.
      */
     unstructuredFormats?: string[];
+    /**
+     * When true and dataPath is a glob, a 19xx/20xx folder starts the partition path, so files
+     * under year folders (e.g. sales/2026/01/f.json) group into one container named after the
+     * folder above them (sales). Ignored for literal paths.
+     */
+    yearFolderPartitions?: boolean;
     [property: string]: any;
 }
 
